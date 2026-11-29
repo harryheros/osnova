@@ -112,6 +112,133 @@ case "$body" in *'write_image "${WRITE_SRC}" "${WRITE_FMT}" "${REAL_DISK}"'*) ok
     *) fail "ubuntu_write_and_reboot does not write through write_image" ;; esac
 case "$body" in *"qemu-img convert"*) fail "ubuntu_write_and_reboot calls qemu-img directly" ;; *) ok ;; esac
 
+# --- Package manager state ----------------------------------------------------
+# A freshly bought VPS whose grub-pc was left half-configured: the template
+# recorded a GRUB disk this VM does not have, and the first unattended GRUB
+# update could not ask for the right one. OsNova must fix the disk, finish
+# the configuration, and only stop (with the reason) if that fails.
+: > "$TMP/disk_a"; : > "$TMP/disk_b"
+yes_ grub_devices_valid "$TMP/disk_a"
+yes_ grub_devices_valid "$TMP/disk_a, $TMP/disk_b"
+no_  grub_devices_valid "$TMP/disk_a, /dev/disk/by-id/ata-QEMU_HARDDISK_QM00001"
+no_  grub_devices_valid ""
+
+PKGBIN="$TMP/pkgbin"; mkdir -p "$PKGBIN"
+cat > "$PKGBIN/dpkg-query" <<'EOF'
+#!/bin/sh
+[ -n "${GRUB_STATE:-}" ] || exit 1
+printf 'install ok %s' "$GRUB_STATE"
+EOF
+cat > "$PKGBIN/debconf-show" <<'EOF'
+#!/bin/sh
+cat "$DEBCONF_DB"
+EOF
+cat > "$PKGBIN/debconf-set-selections" <<'EOF'
+#!/bin/sh
+sed 's/^/set: /' >> "$PKG_LOG"
+EOF
+cat > "$PKGBIN/dpkg" <<'EOF'
+#!/bin/sh
+case "$*" in
+    --audit) cat "$DPKG_BROKEN" ;;
+    *"--configure -a"*) echo "configure: $*" >> "$PKG_LOG"
+                        [ "${DPKG_FIX_OK:-1}" = 1 ] && : > "$DPKG_BROKEN"; true ;;
+esac
+EOF
+cat > "$PKGBIN/findmnt" <<'EOF'
+#!/bin/sh
+echo "$FAKE_BOOT_SRC"
+EOF
+cat > "$PKGBIN/lsblk" <<'EOF'
+#!/bin/sh
+printf '%b\n' "$FAKE_LSBLK"
+EOF
+cat > "$PKGBIN/pgrep" <<'EOF'
+#!/bin/sh
+[ "${FAKE_BUSY:-0}" = 1 ]
+EOF
+chmod +x "$PKGBIN"/*
+
+export DEBCONF_DB="$TMP/debconf" PKG_LOG="$TMP/pkg.log" DPKG_BROKEN="$TMP/dpkg_broken"
+export OSNOVA_EFI_DIR="$TMP/no_efi" OSNOVA_DPKG_DIR="$TMP/dpkg"
+export FAKE_BOOT_SRC=/dev/vda1 FAKE_LSBLK='vda1 part\nvda disk'
+mkdir -p "$OSNOVA_DPKG_DIR/updates"
+STALE='* grub-pc/install_devices: /dev/disk/by-id/ata-QEMU_HARDDISK_QM00001'
+# Run a helper with the fakes; device nodes "exist" (a subshell, so the
+# override does not leak into the other tests).
+# shellcheck disable=SC2317,SC2329  # _is_blk is called by the helper under test
+run_pkg() { ( _is_blk() { true; }; PATH="$PKGBIN:$PATH"; "$@" ); }
+setup_pkg() {   # GRUB_STATE DEBCONF_LINES BROKEN
+    export GRUB_STATE="$1"
+    printf '%b\n' "$2" > "$DEBCONF_DB"
+    printf '%b' "$3" > "$DPKG_BROKEN"
+    : > "$PKG_LOG"
+}
+
+eq "$(run_pkg detect_boot_disks)" /dev/vda "detect_boot_disks"
+eq "$(FAKE_BOOT_SRC=/dev/md0 FAKE_LSBLK='md0 raid1\nsda1 part\nsda disk\nsdb1 part\nsdb disk' \
+    run_pkg detect_boot_disks | paste -sd' ' -)" "/dev/sda /dev/sdb" "detect_boot_disks on RAID1"
+
+# The reported case: stale by-id disk, grub-pc half-configured.
+setup_pkg half-configured "$STALE\n  grub-pc/install_devices_empty: false" \
+    "The following packages are only half configured:\n grub-pc  GRand Unified Bootloader\n"
+run_pkg repair_package_state >/dev/null
+eq "$?" 0 "repair_package_state fixes the reported case"
+eq "$(cat "$PKG_LOG")" "set: grub-pc grub-pc/install_devices multiselect /dev/vda
+configure: --force-confdef --force-confold --configure -a" "GRUB disk corrected before dpkg --configure -a"
+
+# Same stale disk on a fully configured grub-pc: corrected up front, so a
+# grub upgrade pulled in by OsNova's own apt-get cannot hit it.
+setup_pkg installed "$STALE" ""
+run_pkg repair_package_state >/dev/null
+eq "$(cat "$PKG_LOG")" "set: grub-pc grub-pc/install_devices multiselect /dev/vda" "stale disk fixed, nothing to configure"
+
+setup_pkg half-configured "$STALE" ""
+FAKE_BOOT_SRC=/dev/md0 FAKE_LSBLK='md0 raid1\nsda1 part\nsda disk\nsdb1 part\nsdb disk' run_pkg fix_grub_pc_devices >/dev/null
+eq "$(cat "$PKG_LOG")" "set: grub-pc grub-pc/install_devices multiselect /dev/sda, /dev/sdb" "RAID1 /boot: GRUB on both disks"
+
+setup_pkg half-configured "* grub-pc/install_devices:\n  grub-pc/install_devices_empty: false" ""
+run_pkg fix_grub_pc_devices >/dev/null
+eq "$(cat "$PKG_LOG")" "set: grub-pc grub-pc/install_devices multiselect /dev/vda" "empty install devices are filled in"
+
+# Left alone: valid disks, a deliberate empty choice, UEFI hosts, no grub-pc.
+setup_pkg installed "* grub-pc/install_devices: $TMP/disk_a" ""
+run_pkg fix_grub_pc_devices >/dev/null; eq "$(cat "$PKG_LOG")" "" "valid install devices are kept"
+setup_pkg installed "* grub-pc/install_devices:\n* grub-pc/install_devices_empty: true" ""
+run_pkg fix_grub_pc_devices >/dev/null; eq "$(cat "$PKG_LOG")" "" "deliberately empty install devices are kept"
+setup_pkg half-configured "$STALE" ""
+mkdir -p "$TMP/efi"
+OSNOVA_EFI_DIR="$TMP/efi" run_pkg fix_grub_pc_devices >/dev/null; eq "$(cat "$PKG_LOG")" "" "UEFI host: grub-pc untouched"
+setup_pkg "" "$STALE" ""
+run_pkg fix_grub_pc_devices >/dev/null; eq "$(cat "$PKG_LOG")" "" "no grub-pc: nothing to do"
+
+# A clean system is not touched; an interrupted dpkg run is finished.
+setup_pkg installed "* grub-pc/install_devices: $TMP/disk_a" ""
+run_pkg repair_package_state >/dev/null
+eq "$?$(cat "$PKG_LOG")" 0 "clean system: no dpkg run"
+: > "$OSNOVA_DPKG_DIR/updates/0001"
+run_pkg repair_package_state >/dev/null
+eq "$(cat "$PKG_LOG")" "configure: --force-confdef --force-confold --configure -a" "interrupted dpkg journal is finished"
+rm -f "$OSNOVA_DPKG_DIR/updates/0001"
+
+# Still broken afterwards: stop with the package, the fix and the disk state.
+setup_pkg half-configured "$STALE" "The following packages are only half configured:\n grub-pc  GRand Unified Bootloader\n"
+OUT="$(DPKG_FIX_OK=0 run_pkg repair_package_state 2>&1)"
+eq "$?" 1 "repair_package_state fails when packages stay broken"
+case "$OUT" in *"grub-pc  GRand"*) ok ;; *) fail "broken package not named: $OUT" ;; esac
+case "$OUT" in *"DEBIAN_FRONTEND=dialog dpkg --configure -a"*) ok ;; *) fail "no repair hint: $OUT" ;; esac
+case "$OUT" in *"NOT been erased"*) ok ;; *) fail "disk state not stated: $OUT" ;; esac
+
+# Automatic updates running: wait, and give up after the limit.
+FAKE_BUSY=0 run_pkg wait_for_package_manager 0 >/dev/null; eq "$?" 0 "no other package manager"
+FAKE_BUSY=1 run_pkg wait_for_package_manager 0 >/dev/null; eq "$?" 1 "wait gives up at the limit"
+
+# The repair runs before apt touches anything.
+APT="$(sed -n '/^if command -v apt-get/,/^elif/p' "$SCRIPT")"
+eq "$(sed 1d <<<"$APT" | grep -m1 -E 'repair_package_state|apt-get' | xargs)" \
+    "repair_package_state || exit 1" "repair before apt-get"
+unset GRUB_STATE OSNOVA_EFI_DIR OSNOVA_DPKG_DIR
+
 # --- Version and changelog ----------------------------------------------------
 V="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$SCRIPT")"
 eq "$(sed -n 's/^# Version: //p' "$SCRIPT")" "$V" "header version"

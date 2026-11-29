@@ -2,6 +2,29 @@
 
 Releases, newest first.
 
+## 2.3.3 (2026-11-29)
+
+- **Debian/Ubuntu hosts: broken packages are repaired before OsNova
+  installs its tools.** On some freshly bought VPS, `grub-pc` is already
+  half-configured at first login: the provider's template recorded a GRUB
+  install disk the VM does not have (often a `/dev/disk/by-id` path of the
+  build machine), and the first unattended GRUB update could not ask for the
+  right one. apt then stopped OsNova at "Pre-installing essential tools"
+  with *You must correct your GRUB install devices*. OsNova now:
+  - waits (up to 10 minutes) for automatic updates that are still running;
+  - on BIOS hosts, points `grub-pc` at the disk(s) holding `/boot` when the
+    recorded install devices do not exist — also when `grub-pc` is fully
+    configured, so a GRUB upgrade pulled in by OsNova's own apt run cannot
+    hit the same error;
+  - finishes interrupted or half-configured packages (`dpkg --configure -a`);
+  - stops with the broken packages named, the command to repair them and a
+    note that the disk has not been erased, if they are still broken.
+- A failed package list update or tool install now ends with the same note
+  instead of a bare apt error, and apt waits for another package manager's
+  lock for up to 5 minutes.
+- Offline tests for the repair, including the reported case.
+- No changes to options or defaults.
+
 ## 2.3.2 (2026-11-24)
 
 - **Ubuntu: safer final write on small hosts.** The cloud image is written

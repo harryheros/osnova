@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Project: OsNova - System Deployment & Reinstallation Engine
-# Version: 2.3.2
+# Version: 2.3.3
 # Description: BIOS + UEFI compatible automated network installer
 #              for Debian and Ubuntu systems on VPS and bare-metal servers.
 #
@@ -23,7 +23,7 @@ OS_TYPE="debian"
 RELEASE=""
 SSH_PORT="22"
 ROOT_PASS=""
-VERSION="2.3.2"
+VERSION="2.3.3"
 TARGET_DISK=""
 PASSWORD_WAS_GENERATED=0
 DNS_SERVERS="8.8.8.8 8.8.4.4"
@@ -240,6 +240,122 @@ write_image() {   # SRC FMT DISK
     [ "$2" = "qcow2" ] && { cat "$1" >/dev/null 2>&1 || true; }
     qemu-img convert -f "$2" -O raw -t none -p "$1" "$3" \
         || qemu-img convert -f "$2" -O raw -p "$1" "$3"
+}
+
+# --- Package manager state (Debian/Ubuntu hosts) ------------------------------
+# apt finishes every half-configured package before it installs anything, so
+# a package the host left broken makes OsNova's own tool install fail — on a
+# VPS that was just bought, before the user has touched it. The usual culprit
+# is grub-pc: provider templates record a GRUB install disk that does not
+# exist on the customer's VM (often a /dev/disk/by-id path of the machine the
+# template was built on). Its postinst cannot ask for the right disk without
+# a terminal, so the first unattended GRUB update (unattended-upgrades soon
+# after first boot, or apt pulling a newer grub2-common for OsNova) stops
+# with "You must correct your GRUB install devices" and leaves it half-done.
+# These helpers act only when repair_package_state is called.
+
+# True if the debconf list ("DEV1, DEV2") names at least one device and every
+# one of them exists.
+grub_devices_valid() {   # LIST
+    local d n=0
+    for d in ${1//,/ }; do
+        [ -e "$d" ] || return 1
+        n=$((n + 1))
+    done
+    [ "$n" -gt 0 ]
+}
+
+# The disks BIOS GRUB is installed to: those under the filesystem holding
+# /boot (several for /boot on RAID1, which is what grub-pc expects).
+detect_boot_disks() {
+    local src d out
+    src=$(findmnt -no SOURCE -T /boot 2>/dev/null | head -n1)
+    src="${src%%\[*}"
+    if [ -n "$src" ] && _is_blk "$src"; then
+        out=$(lsblk -nsro NAME,TYPE "$src" 2>/dev/null | awk '$2 == "disk" {print "/dev/" $1}' | sort -u)
+    else
+        d=$(detect_root_disk) || return 1
+        case "$d" in
+            MULTI:*) out=$(for x in ${d#MULTI:}; do echo "/dev/$x"; done) ;;
+            *)       out="$d" ;;
+        esac
+    fi
+    [ -n "$out" ] && echo "$out"
+}
+
+_debconf_get() {   # PACKAGE QUESTION
+    debconf-show "$1" 2>/dev/null | sed -n "s|^[* ] $2: *||p"
+}
+
+# Point grub-pc at the disk(s) this host really boots from when the recorded
+# install devices are missing. BIOS hosts only: GRUB already sits in the MBR
+# of that disk, so this is the answer the postinst's own dialog would get.
+# An empty list is left alone when it was a deliberate choice
+# (install_devices_empty=true), as grub-pc upgrades then work without one.
+fix_grub_pc_devices() {
+    local state cur disks
+    state=$(dpkg-query -W -f='${Status}' grub-pc 2>/dev/null | awk '{print $3}')
+    case "$state" in ""|not-installed|config-files) return 0 ;; esac
+    [ -d "${OSNOVA_EFI_DIR:-/sys/firmware/efi}" ] && return 0
+    cur=$(_debconf_get grub-pc grub-pc/install_devices)
+    if [ -n "$cur" ]; then
+        grub_devices_valid "$cur" && return 0
+    elif [ "$(_debconf_get grub-pc grub-pc/install_devices_empty)" = "true" ]; then
+        return 0
+    fi
+    disks=$(detect_boot_disks | paste -sd, - | sed 's/,/, /g')
+    [ -n "$disks" ] || return 1
+    if [ -n "$cur" ]; then
+        echo -e "${YELLOW}grub-pc is set to install GRUB to ${cur}, which does not exist on this system.${NC}"
+    else
+        echo -e "${YELLOW}grub-pc has no GRUB install disk set.${NC}"
+    fi
+    echo -e "${YELLOW}Setting it to the boot disk: ${disks}${NC}"
+    echo "grub-pc grub-pc/install_devices multiselect ${disks}" | debconf-set-selections
+}
+
+# Another package manager at work — typically unattended-upgrades right
+# after a fresh VPS boots. (The unattended-upgrade-shutdown helper idles all
+# the time and is not counted.)
+pkg_manager_busy() {
+    pgrep -x 'apt|apt-get|aptitude|dpkg' >/dev/null 2>&1 && return 0
+    pgrep -f 'bin/unattended-upgrade( |$)' >/dev/null 2>&1
+}
+
+wait_for_package_manager() {   # [SECONDS]
+    local waited=0 limit="${1:-600}"
+    pkg_manager_busy || return 0
+    echo -e "${YELLOW}Another package manager is running (automatic updates?); waiting up to $((limit / 60)) min...${NC}"
+    while pkg_manager_busy; do
+        [ "$waited" -ge "$limit" ] && return 1
+        sleep 5; waited=$((waited + 5))
+    done
+}
+
+# Bring dpkg to a clean state before OsNova installs its tools: wait for
+# automatic updates, correct grub-pc's install devices, and finish what was
+# left half-done — the same packages apt would configure anyway, but with
+# the GRUB disk fixed first. Fails, with the reason, only if that does not
+# work; nothing has been changed on the disk at that point.
+repair_package_state() {
+    local dpkg_dir="${OSNOVA_DPKG_DIR:-/var/lib/dpkg}" left line
+    command -v dpkg >/dev/null 2>&1 || return 0
+    wait_for_package_manager 600 || \
+        echo -e "${YELLOW}Warning: the other package manager is still running; continuing anyway.${NC}"
+    fix_grub_pc_devices || \
+        echo -e "${YELLOW}Warning: could not determine the boot disk for grub-pc.${NC}"
+    if [ -n "$(dpkg --audit 2>/dev/null)" ] || [ -n "$(ls -A "$dpkg_dir/updates" 2>/dev/null)" ]; then
+        echo -e "${YELLOW}Finishing package operations left incomplete on this system (dpkg --configure -a)...${NC}"
+        dpkg --force-confdef --force-confold --configure -a || true
+    fi
+    left=$(dpkg --audit 2>/dev/null)
+    [ -z "$left" ] && return 0
+    echo -e "${RED}Error: some packages on this system are broken, so OsNova cannot install its tools:${NC}"
+    while IFS= read -r line; do echo "        $line"; done <<<"$left"
+    echo -e "${YELLOW}Repair them (this asks any questions the packages need), then rerun OsNova:${NC}"
+    echo -e "        DEBIAN_FRONTEND=dialog dpkg --configure -a"
+    echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+    return 1
 }
 
 # Allow tests to load only the helpers above.
@@ -475,9 +591,19 @@ VAULTEOF
 fi
 
 if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -y
-    apt-get install -y curl util-linux wget ca-certificates kexec-tools tar gzip cpio \
-        grub2-common cloud-guest-utils e2fsprogs qemu-utils gdisk
+    repair_package_state || exit 1
+    if ! apt-get update -y; then
+        echo -e "${RED}Error: updating the package lists failed (see the apt output above).${NC}"
+        echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+        exit 1
+    fi
+    if ! apt-get install -y -o DPkg::Lock::Timeout=300 \
+            curl util-linux wget ca-certificates kexec-tools tar gzip cpio \
+            grub2-common cloud-guest-utils e2fsprogs qemu-utils gdisk; then
+        echo -e "${RED}Error: installing the tools OsNova needs failed (see the apt output above).${NC}"
+        echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+        exit 1
+    fi
 elif command -v dnf >/dev/null 2>&1; then
     dnf install -y curl util-linux wget ca-certificates kexec-tools tar gzip cpio qemu-img gdisk \
         grub2 grub2-tools cloud-utils-growpart e2fsprogs
