@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Project: OsNova - System Deployment & Reinstallation Engine
-# Version: 2.3.3
+# Version: 2.3.4
 # Description: BIOS + UEFI compatible automated network installer
 #              for Debian and Ubuntu systems on VPS and bare-metal servers.
 #
@@ -23,7 +23,7 @@ OS_TYPE="debian"
 RELEASE=""
 SSH_PORT="22"
 ROOT_PASS=""
-VERSION="2.3.3"
+VERSION="2.3.4"
 TARGET_DISK=""
 PASSWORD_WAS_GENERATED=0
 DNS_SERVERS="8.8.8.8 8.8.4.4"
@@ -229,13 +229,10 @@ detect_nic_mac() {   # IFACE
     return 1
 }
 
-# Write an image over the whole disk. The source is a file on the very disk
-# being overwritten, so it must be read from memory, not from blocks the
-# write has already replaced. A buffered write sends gigabytes through the
-# page cache and can push the source out of memory on a small host; direct
-# I/O (-t none) keeps the write out of the cache. The source is read once
-# beforehand so it starts out cached. Disks that refuse direct I/O get the
-# buffered write.
+# Write an image over the whole disk. The source must not be read from the
+# disk being overwritten: since 2.3.4 it is a copy in a tmpfs (see
+# stage_image_in_memory). Direct I/O (-t none) keeps the gigabytes written
+# out of the page cache; disks that refuse it get the buffered write.
 write_image() {   # SRC FMT DISK
     [ "$2" = "qcow2" ] && { cat "$1" >/dev/null 2>&1 || true; }
     qemu-img convert -f "$2" -O raw -t none -p "$1" "$3" \
@@ -356,6 +353,99 @@ repair_package_state() {
     echo -e "        DEBIAN_FRONTEND=dialog dpkg --configure -a"
     echo -e "${YELLOW}The disk has NOT been erased.${NC}"
     return 1
+}
+
+# --- Holding the Ubuntu image in memory ---------------------------------------
+# The cloud image is written over the very disk that holds the image file, so
+# every block of the file must be read before the write reaches where it
+# lies. Until 2.3.3 the write relied on the file staying in the page cache:
+# on a host whose memory could not hold it (the 593 MB 24.04 image on a
+# 512 MB VPS), or on the loop-device path that never read it beforehand, the
+# write read back blocks it had already replaced and left a broken disk. The
+# image is now copied into a tmpfs first (swap off, since swap may live on
+# that disk), and the install stops before anything is erased when the
+# memory is not there.
+IMAGE_HEADROOM_MB=128   # kept free beside the image: qemu-img, kernel, shell
+
+mem_available_mb() {
+    awk '/^MemAvailable:/ {a = $2} /^MemFree:/ {f = $2} /^Cached:/ {c = $2}
+         END {print int((a ? a : f + c) / 1024)}' "${OSNOVA_MEMINFO:-/proc/meminfo}"
+}
+
+image_fits_in_memory() {   # SIZE_MB
+    [ "$(mem_available_mb)" -ge $(( $1 + IMAGE_HEADROOM_MB )) ]
+}
+
+# Data in the file, in MB rounded up (holes in a sparse file not counted).
+image_data_mb() {   # FILE
+    du -B1M "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# Content-Length of a URL in MB rounded up; nothing when the server does not
+# say (the check after the download still applies).
+remote_size_mb() {   # URL
+    wget --spider -S --tries=2 --timeout=20 "$1" 2>&1 \
+        | awk 'tolower($1) == "content-length:" {n = $2} END {if (n > 0) print int((n + 1048575) / 1048576)}'
+}
+
+swap_in_use() {
+    [ "$(grep -c . "${OSNOVA_SWAPS:-/proc/swaps}" 2>/dev/null)" -gt 1 ]
+}
+
+# Copy the image into a tmpfs at DIR, compressing a raw image to qcow2 on the
+# way, and set STAGED_IMAGE. Returns 2 when the memory is not there, 1 on any
+# other failure; the disk is untouched either way.
+STAGED_IMAGE="" SWAP_TURNED_OFF=0
+stage_image_in_memory() {   # SRC FMT DIR NEED_MB
+    local src="$1" fmt="$2" dir="$3" need="$4"
+    image_fits_in_memory "$need" || return 2
+    if swap_in_use; then
+        swapoff -a || return 2
+        SWAP_TURNED_OFF=1
+        image_fits_in_memory "$need" || return 2
+    fi
+    mkdir -p "$dir" || return 1
+    mount -t tmpfs -o "size=$((need + 64))m,mode=0700" osnova-image "$dir" || return 1
+    if [ "$fmt" = "qcow2" ]; then
+        cp "$src" "$dir/image.qcow2" || return 1
+    else
+        qemu-img convert -c -f raw -O qcow2 "$src" "$dir/image.qcow2" || return 1
+    fi
+    STAGED_IMAGE="$dir/image.qcow2"
+}
+
+# --- GRUB files changed for the Debian installer entry -----------------------
+# Saved before the change and put back on Ctrl+C or a failure, so the host
+# boots exactly as before. Until 2.3.3 an abort removed only the menu entry:
+# GRUB_DEFAULT=saved and the other settings stayed, and the host's own
+# /etc/grub.d/40_custom was already overwritten.
+GRUB_FILES=(/etc/default/grub /etc/grub.d/40_custom /boot/grub/grubenv /boot/grub2/grubenv)
+
+backup_grub_files() {   # DIR
+    local f dst
+    mkdir -p "$1" || return 1
+    for f in "${GRUB_FILES[@]}"; do
+        dst="$1/${f//\//_}"
+        rm -f "$dst" "$dst.absent"
+        if [ -e "${OSNOVA_ROOT:-}$f" ]; then
+            cp -p "${OSNOVA_ROOT:-}$f" "$dst" || return 1
+        else
+            : > "$dst.absent" || return 1
+        fi
+    done
+}
+
+restore_grub_files() {   # DIR
+    local f src rc=0
+    for f in "${GRUB_FILES[@]}"; do
+        src="$1/${f//\//_}"
+        if [ -e "$src" ]; then
+            cp -p "$src" "${OSNOVA_ROOT:-}$f" || rc=1
+        elif [ -e "$src.absent" ]; then
+            rm -f "${OSNOVA_ROOT:-}$f" || rc=1
+        fi
+    done
+    return "$rc"
 }
 
 # Allow tests to load only the helpers above.
@@ -628,8 +718,11 @@ echo -e "\n${BOLD}${CYAN}Step: Detecting environment and network...${NC}"
 
 # --- Cleanup trap ---
 LOOP_DEVS=""
+IMAGE_RAM_DIR="/tmp/osnova_image"
 cleanup() {
     umount /tmp/img_root_mnt 2>/dev/null || true
+    umount "$IMAGE_RAM_DIR" 2>/dev/null || true
+    if [ "$SWAP_TURNED_OFF" -eq 1 ]; then swapon -a 2>/dev/null || true; fi
     umount /tmp/efi_fix_mnt  2>/dev/null || true
     qemu-nbd --disconnect /dev/nbd0 2>/dev/null || true
     for d in $LOOP_DEVS; do losetup -d "$d" 2>/dev/null || true; done
@@ -639,7 +732,12 @@ cleanup() {
     # Clean temporary work directory
     rm -rf /var/tmp/osnova 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM HUP PIPE
+# A trap on INT only runs its command and the script then goes on: until
+# 2.3.3 Ctrl+C ran cleanup and the script carried on (in the Ubuntu
+# countdown, into the write step with the image already deleted). It now
+# stops; the EXIT trap cleans up. Before the write, the disk is untouched.
+trap cleanup EXIT
+trap 'echo -e "\n${CYAN}Aborted. The disk has NOT been erased.${NC}"; exit 130' INT TERM HUP PIPE
 
 # --- Disk Detection ---
 if [ -n "$TARGET_DISK" ]; then
@@ -777,6 +875,7 @@ else
         *)    REL_NAME="noble";    FULL_VER="24.04" ;;
     esac
     DISPLAY_NAME="Ubuntu ${FULL_VER} (${REL_NAME})"
+    IMG_URL="https://cloud-images.ubuntu.com/releases/${REL_NAME}/release/ubuntu-${FULL_VER}-server-cloudimg-amd64.img"
 fi
 
 echo -e "      Target OS : ${YELLOW}${DISPLAY_NAME}${NC}"
@@ -813,6 +912,14 @@ else
         echo -e "${RED}Error: /var/tmp has only ${TMP_FREE} MB free; the Ubuntu image needs at least 1.5 GB.${NC}"
         PREFLIGHT_FAIL=1
     fi
+    # The image is held in memory while it is written over the disk.
+    IMG_MB="$(remote_size_mb "$IMG_URL")"
+    if [ -n "$IMG_MB" ] && ! image_fits_in_memory "$IMG_MB"; then
+        echo -e "${RED}Error: the Ubuntu image (${IMG_MB} MB) is held in memory while it is written over the disk,${NC}"
+        echo -e "${RED}       plus ${IMAGE_HEADROOM_MB} MB to spare; this host has $(mem_available_mb) MB available.${NC}"
+        echo -e "${YELLOW}Install Debian instead (-d): its installer runs from memory and fetches packages from the network.${NC}"
+        PREFLIGHT_FAIL=1
+    fi
 fi
 
 DISK_BYTES=$(lsblk -bdno SIZE "$REAL_DISK" 2>/dev/null || echo 0)
@@ -839,7 +946,7 @@ if [ "$FORCE_MODE" -eq 0 ]; then
     echo -ne "${YELLOW}Type 'yes' to continue, or anything else to abort: ${NC}"
     read -r CONFIRM
     if [ "$CONFIRM" != "yes" ]; then
-        echo -e "${CYAN}Aborted. No changes were made.${NC}"
+        echo -e "${CYAN}Aborted. The disk was not touched (only the tools OsNova needs were installed).${NC}"
         exit 0
     fi
 fi
@@ -1144,7 +1251,6 @@ PRESEEDTAILEOF
 # ==============================================================================
 install_ubuntu() {
     echo -e "\n${BOLD}${CYAN}Step: Installing Ubuntu via cloud image...${NC}"
-    IMG_URL="https://cloud-images.ubuntu.com/releases/${REL_NAME}/release/ubuntu-${FULL_VER}-server-cloudimg-amd64.img"
     IMG_PATH="/var/tmp/ubuntu-cloud.img"
     RAW_PATH="/var/tmp/ubuntu-cloud.raw"
     # Remove stale images from any previous run (a resumed download from a
@@ -1213,6 +1319,7 @@ install_ubuntu() {
             exit 1
         fi
         echo -e "${CYAN}nbd unavailable — converting to raw and using loop devices...${NC}"
+        QCOW2_MB="$(image_data_mb "${IMG_PATH}")"   # what the image needs in memory later
         qemu-img convert -f qcow2 -O raw "${IMG_PATH}" "${RAW_PATH}"
         rm -f "${IMG_PATH}"
         # Map partitions by offset from the partition table (no reliance on
@@ -1370,6 +1477,29 @@ EOF
         WRITE_SRC="${RAW_PATH}"; WRITE_FMT="raw"
     fi
     sync
+
+    # 12. Hold the image in memory: the write must not read it back from the
+    #     disk it is replacing. A raw image is compressed to qcow2 first.
+    local need rc=0
+    if [ "$WRITE_FMT" = "qcow2" ]; then
+        need="$(image_data_mb "${WRITE_SRC}")"
+    else
+        need=$(( ${QCOW2_MB:-1024} + ${QCOW2_MB:-1024} / 4 ))   # recompressed: about the download's size
+        echo -e "${CYAN}Compressing the image into memory (this takes a minute or two)...${NC}"
+    fi
+    stage_image_in_memory "${WRITE_SRC}" "${WRITE_FMT}" "${IMAGE_RAM_DIR}" "${need:-0}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 2 ]; then
+            echo -e "${RED}Error: the image (${need} MB) must be held in memory while it is written, plus ${IMAGE_HEADROOM_MB} MB to spare;${NC}"
+            echo -e "${RED}       this host has $(mem_available_mb) MB available.${NC}"
+            echo -e "${YELLOW}Install Debian instead (-d): its installer runs from memory and fetches packages from the network.${NC}"
+        else
+            echo -e "${RED}Error: could not copy the image into memory.${NC}"
+        fi
+        echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+        exit 1
+    fi
+    WRITE_SRC="${STAGED_IMAGE}"; WRITE_FMT="qcow2"
     GRUB_TITLE=""
 }
 
@@ -1410,9 +1540,63 @@ fi
 # ==============================================================================
 # GRUB CONFIGURATION (Debian only)
 # ==============================================================================
+# Put GRUB back as it was: the saved files, the config regenerated from them
+# and the installer kernel removed. Used on Ctrl+C and when the entry cannot
+# be added.
+GRUB_BACKUP="${WORKDIR}/grub-backup"
+GRUB_CFGS=""
+# The configs grub(2)-mkconfig writes where there is no update-grub.
+# RHEL-family systems use /boot/grub2/grub.cfg; RHEL/CentOS 7-8 UEFI keep
+# the real config on the ESP, RHEL 9+ only a stub there (it contains
+# "configfile"), which is left alone.
+mkconfig_targets() {
+    local c
+    for c in /boot/grub2/grub.cfg /boot/grub/grub.cfg; do
+        [ -f "$c" ] && echo "$c"
+    done
+    for c in /boot/efi/EFI/*/grub.cfg; do
+        [ -f "$c" ] || continue
+        grep -q 'configfile' "$c" && continue
+        echo "$c"
+    done
+    return 0
+}
+undo_grub_changes() {
+    trap cleanup EXIT   # once is enough
+    restore_grub_files "$GRUB_BACKUP" || \
+        echo -e "${YELLOW}Warning: could not restore every GRUB file from ${GRUB_BACKUP}.${NC}"
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub >/dev/null 2>&1 || true
+    else
+        local mk c
+        mk="$(command -v grub2-mkconfig || command -v grub-mkconfig)"
+        for c in $(mkconfig_targets); do "$mk" -o "$c" >/dev/null 2>&1 || true; done
+    fi
+    rm -f "${KERNEL_PATH}" "${INITRD_PATH}" 2>/dev/null || true
+}
+
+# Ctrl+C from the first GRUB change on must leave a normally-booting system:
+# once the installer entry is the GRUB default, the NEXT reboot, whenever it
+# happens, would start the installer and wipe the disk.
+revert_debian_grub() {
+    echo -e "\n${YELLOW}Aborted — putting GRUB back as it was...${NC}"
+    undo_grub_changes
+    echo -e "${CYAN}Aborted. The current system will boot normally.${NC}"
+    exit 1
+}
+
 if [ "$OS_TYPE" = "debian" ]; then
     echo -e "\n${BOLD}${CYAN}Step: Patching GRUB bootloader (Debian)...${NC}"
 
+    if ! backup_grub_files "$GRUB_BACKUP"; then
+        echo -e "${RED}Error: could not save the GRUB configuration before changing it.${NC}"
+        echo -e "${YELLOW}The disk has NOT been erased; nothing was changed in GRUB.${NC}"
+        exit 1
+    fi
+    # From here on, any way out but the reboot into the installer puts GRUB
+    # back: Ctrl+C, and a failing step (set -e) through the EXIT trap.
+    trap revert_debian_grub INT TERM
+    trap 'undo_grub_changes; cleanup' EXIT
     BOOT_UUID=$(/usr/sbin/grub-probe --target=fs_uuid /boot 2>/dev/null || grub-probe --target=fs_uuid /boot)
     KERN_BN="$(basename "${KERNEL_PATH}")"
     INIT_BN="$(basename "${INITRD_PATH}")"
@@ -1461,27 +1645,20 @@ EOF
     # Regenerate the config GRUB actually reads. RHEL-family systems use
     # /boot/grub2/grub.cfg; v2.2 wrote /boot/grub/grub.cfg there, so the
     # installer entry never appeared and the host rebooted into the old OS.
-    GRUB_CFGS=""
     if command -v update-grub >/dev/null 2>&1; then
         update-grub
         GRUB_CFGS="/boot/grub/grub.cfg"
     else
         MKCONFIG="$(command -v grub2-mkconfig || command -v grub-mkconfig)"
-        for c in /boot/grub2/grub.cfg /boot/grub/grub.cfg; do
-            [ -f "$c" ] && { "$MKCONFIG" -o "$c"; GRUB_CFGS="$GRUB_CFGS $c"; }
-        done
-        # RHEL/CentOS 7-8 UEFI keep the real config on the ESP; RHEL 9+ put
-        # only a stub there (it contains "configfile") — leave stubs alone.
-        for c in /boot/efi/EFI/*/grub.cfg; do
-            [ -f "$c" ] || continue
-            grep -q 'configfile' "$c" && continue
+        for c in $(mkconfig_targets); do
             "$MKCONFIG" -o "$c"; GRUB_CFGS="$GRUB_CFGS $c"
         done
     fi
     # shellcheck disable=SC2086  # one argument per config file
     if [ -z "$GRUB_CFGS" ] || ! grep -qs "menuentry '${GRUB_TITLE}'" $GRUB_CFGS; then
         echo -e "${RED}Error: the installer entry did not make it into the GRUB configuration.${NC}"
-        echo -e "${YELLOW}The disk has NOT been erased; the current system keeps booting normally.${NC}"
+        undo_grub_changes
+        echo -e "${YELLOW}The disk has NOT been erased; GRUB is back as it was and the current system keeps booting normally.${NC}"
         exit 1
     fi
 
@@ -1523,28 +1700,7 @@ if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
     echo -e "\n${RED}${BOLD}IMPORTANT: Save the generated root password before reboot:${NC} ${YELLOW}${ROOT_PASS}${NC}"
 fi
 
-# Ctrl+C during the countdown must leave a normally-booting system. For
-# Debian the installer entry is already the GRUB default at this point, so
-# undo that — otherwise the NEXT reboot, whenever it happens, would start
-# the installer and wipe the disk.
-revert_debian_grub() {
-    echo -e "\n${YELLOW}Aborted — restoring the normal boot entry...${NC}"
-    sed -i "/^menuentry '${GRUB_TITLE}'/,/^}/d" /etc/grub.d/40_custom 2>/dev/null || true
-    if command -v grub-set-default >/dev/null 2>&1; then
-        grub-set-default 0 2>/dev/null || true
-    elif command -v grub2-set-default >/dev/null 2>&1; then
-        grub2-set-default 0 2>/dev/null || true
-    fi
-    update-grub >/dev/null 2>&1 || {
-        MKCONFIG="$(command -v grub2-mkconfig || command -v grub-mkconfig)"
-        for c in $GRUB_CFGS; do "$MKCONFIG" -o "$c" >/dev/null 2>&1 || true; done
-    }
-    rm -f "${KERNEL_PATH}" "${INITRD_PATH}" 2>/dev/null || true
-    echo -e "${CYAN}Aborted. The current system will boot normally.${NC}"
-    exit 1
-}
 if [ "$OS_TYPE" = "debian" ]; then
-    trap revert_debian_grub INT TERM
     echo -e "\n${YELLOW}Press Ctrl+C now to abort and restore normal booting.${NC}"
 fi
 
@@ -1559,6 +1715,7 @@ echo -e "\n${RED}${BOLD}Rebooting now!${NC}"
 sync && sleep 2
 
 if [ "$OS_TYPE" = "debian" ]; then
+    trap cleanup EXIT   # committed: the installer entry stays
     reboot -f
 else
     trap - EXIT INT TERM HUP PIPE   # no cleanup after the root fs goes read-only

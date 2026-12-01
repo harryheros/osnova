@@ -4,6 +4,7 @@
 # helper functions, and commands with side effects are replaced by fakes.
 #
 #   bash tests/test_reinstall.sh
+# shellcheck disable=SC2016,SC2030,SC2031  # literal script text is matched; PATH changes are meant to stay local
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -238,6 +239,125 @@ APT="$(sed -n '/^if command -v apt-get/,/^elif/p' "$SCRIPT")"
 eq "$(sed 1d <<<"$APT" | grep -m1 -E 'repair_package_state|apt-get' | xargs)" \
     "repair_package_state || exit 1" "repair before apt-get"
 unset GRUB_STATE OSNOVA_EFI_DIR OSNOVA_DPKG_DIR
+
+# --- Holding the Ubuntu image in memory ---------------------------------------
+# The image is written over the disk that holds it, so it must be in memory:
+# 2.3.3 relied on the page cache (a 593 MB image on a 512 MB host could not
+# stay there, and the loop-device path never read it beforehand).
+printf 'MemTotal: 2048000 kB\nMemFree: 100000 kB\nMemAvailable: 1048576 kB\nCached: 500000 kB\n' > "$TMP/meminfo"
+printf 'MemTotal: 2048000 kB\nMemFree: 204800 kB\nCached: 307200 kB\n' > "$TMP/meminfo_old"
+printf 'MemTotal: 500000 kB\nMemAvailable: 389120 kB\n' > "$TMP/meminfo_512"
+eq "$(OSNOVA_MEMINFO="$TMP/meminfo" mem_available_mb)" 1024 "mem_available_mb"
+eq "$(OSNOVA_MEMINFO="$TMP/meminfo_old" mem_available_mb)" 500 "mem_available_mb without MemAvailable"
+fits() { OSNOVA_MEMINFO="$1" image_fits_in_memory "$2"; }
+yes_ fits "$TMP/meminfo" 593          # 1 GB available: the 24.04 image fits
+no_  fits "$TMP/meminfo_512" 593      # a 512 MB host: it does not
+no_  fits "$TMP/meminfo" 900          # 900 + 128 headroom > 1024
+
+dd if=/dev/zero of="$TMP/sparse.img" bs=1M count=0 seek=64 2>/dev/null
+dd if=/dev/urandom of="$TMP/sparse.img" bs=1M count=3 conv=notrunc 2>/dev/null
+eq "$(image_data_mb "$TMP/sparse.img")" 3 "image_data_mb counts data, not holes"
+
+cat > "$FAKEBIN/wget" <<'EOF'
+#!/bin/sh
+[ "${FAKE_NO_LENGTH:-0}" = 1 ] && { echo "  HTTP/1.1 200 OK" >&2; exit 0; }
+printf '  HTTP/1.1 302 Found\n  Content-Length: 0\n  HTTP/1.1 200 OK\n  Content-Length: 621805569\n' >&2
+EOF
+chmod +x "$FAKEBIN/wget"
+eq "$(PATH="$FAKEBIN:$PATH" remote_size_mb https://example.invalid/x.img)" 594 "remote_size_mb (after a redirect)"
+eq "$(FAKE_NO_LENGTH=1 PATH="$FAKEBIN:$PATH" remote_size_mb https://example.invalid/x.img)" "" "remote_size_mb without a length"
+
+STAGEBIN="$TMP/stagebin"; mkdir -p "$STAGEBIN"
+for c in mount swapoff; do
+    printf '#!/bin/sh\necho "%s $*" >> "$STAGE_LOG"\n' "$c" > "$STAGEBIN/$c"
+done
+cat > "$STAGEBIN/qemu-img" <<'EOF'
+#!/bin/sh
+echo "qemu-img $*" >> "$STAGE_LOG"
+for last; do :; done
+echo compressed > "$last"
+EOF
+chmod +x "$STAGEBIN"/*
+export STAGE_LOG="$TMP/stage.log"
+printf 'Filename\tType\tSize\tUsed\tPriority\n' > "$TMP/swaps_none"
+printf 'Filename\tType\tSize\tUsed\tPriority\n/swapfile file 1048572 0 -2\n' > "$TMP/swaps_on"
+echo image-bytes > "$TMP/src.qcow2"
+stage() {   # MEMINFO SWAPS SRC FMT NEED -> rc; STAGED_IMAGE and SWAP_TURNED_OFF set
+    : > "$STAGE_LOG"; STAGED_IMAGE=""; SWAP_TURNED_OFF=0; rm -rf "$TMP/ram"
+    OSNOVA_MEMINFO="$1" OSNOVA_SWAPS="$2" PATH="$STAGEBIN:$PATH" stage_image_in_memory "$3" "$4" "$TMP/ram" "$5"
+}
+stage "$TMP/meminfo" "$TMP/swaps_none" "$TMP/src.qcow2" qcow2 593
+eq "$?" 0 "stage qcow2"
+eq "$STAGED_IMAGE" "$TMP/ram/image.qcow2" "staged image path"
+eq "$(cat "$TMP/ram/image.qcow2" 2>/dev/null)" image-bytes "qcow2 copied into memory"
+eq "$(cat "$STAGE_LOG")" "mount -t tmpfs -o size=657m,mode=0700 osnova-image $TMP/ram" "a tmpfs sized for the image"
+stage "$TMP/meminfo" "$TMP/swaps_none" "$TMP/src.raw" raw 650
+eq "$?" 0 "stage raw"
+eq "$(sed -n 2p "$STAGE_LOG")" "qemu-img convert -c -f raw -O qcow2 $TMP/src.raw $TMP/ram/image.qcow2" "raw compressed into memory"
+stage "$TMP/meminfo_512" "$TMP/swaps_none" "$TMP/src.qcow2" qcow2 593
+eq "$?$(cat "$STAGE_LOG")$STAGED_IMAGE" 2 "too little memory: refused, nothing mounted"
+stage "$TMP/meminfo" "$TMP/swaps_on" "$TMP/src.qcow2" qcow2 593
+eq "$?$SWAP_TURNED_OFF$(head -n1 "$STAGE_LOG")" "01swapoff -a" "swap turned off first (it may be on the disk being replaced)"
+
+UBU="$(sed -n '/^install_ubuntu() {/,/^}/p' "$SCRIPT")"
+case "$UBU" in *'stage_image_in_memory "${WRITE_SRC}" "${WRITE_FMT}" "${IMAGE_RAM_DIR}"'*) ok ;;
+    *) fail "install_ubuntu does not stage the image in memory" ;; esac
+# shellcheck disable=SC2016  # literal text of the script
+case "$UBU" in *'WRITE_SRC="${STAGED_IMAGE}"; WRITE_FMT="qcow2"'*) ok ;; *) fail "the write does not read the staged image" ;; esac
+yes_ test "$(grep -n 'qemu-nbd --disconnect /dev/nbd0$' <<<"$UBU" | cut -d: -f1)" -lt "$(grep -n 'stage_image_in_memory' <<<"$UBU" | cut -d: -f1)"
+yes_ test "$(grep -n 'QCOW2_MB="$(image_data_mb' <<<"$UBU" | cut -d: -f1)" -lt "$(grep -n 'rm -f "${IMG_PATH}"$' <<<"$UBU" | head -n1 | cut -d: -f1)"
+# Checked before the confirmation too, from the image's size on the server.
+yes_ test "$(grep -n 'image_fits_in_memory "$IMG_MB"' "$SCRIPT" | cut -d: -f1)" -lt "$(grep -n '^# CONFIRMATION PROMPT' "$SCRIPT" | cut -d: -f1)"
+CLEANUP="$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT")"
+case "$CLEANUP" in *'umount "$IMAGE_RAM_DIR"'*'swapon -a'*) ok ;; *) fail "cleanup leaves the tmpfs or swap" ;; esac
+
+# --- Ctrl+C stops the script --------------------------------------------------
+# An INT trap only runs its command; 2.3.3 trapped INT with cleanup alone, so
+# Ctrl+C in the Ubuntu countdown cleaned up and went on into the write.
+TRAPS="$(sed -n '/^cleanup() {/,/^# --- Disk Detection/p' "$SCRIPT" | grep '^trap ')"
+cat > "$TMP/traps.sh" <<EOF
+CYAN='' NC=''
+cleanup() { echo cleanup; }
+$TRAPS
+for i in 1 2 3 4 5; do sleep 1; done
+echo CONTINUED
+EOF
+set -m   # job control: a background job would otherwise start with SIGINT ignored
+bash "$TMP/traps.sh" > "$TMP/traps.out" 2>&1 & TP=$!
+set +m
+sleep 1.5; kill -INT "$TP"; wait "$TP"; TRC=$?
+eq "$TRC" 130 "Ctrl+C exit status"
+eq "$(tr '\n' '|' < "$TMP/traps.out")" "|Aborted. The disk has NOT been erased.|cleanup|" "Ctrl+C: stop, then clean up once"
+no_ grep -q 'No changes were made' "$SCRIPT"   # tools were already installed by then
+
+# --- GRUB put back on abort ---------------------------------------------------
+# 2.3.3's Ctrl+C removed only the menu entry: GRUB_DEFAULT=saved and the other
+# settings stayed, and the host's own 40_custom was already overwritten.
+GR="$TMP/grubroot"
+mkdir -p "$GR/etc/default" "$GR/etc/grub.d" "$GR/boot/grub"
+printf 'GRUB_DEFAULT=2\nGRUB_TIMEOUT=0\n' > "$GR/etc/default/grub"
+printf '#!/bin/sh\nexec tail -n +3 $0\nmenuentry "mine" { true }\n' > "$GR/etc/grub.d/40_custom"
+printf 'saved_entry=2\n' > "$GR/boot/grub/grubenv"
+grubsum() { (cd "$GR" && find . -type f | sort | xargs sha256sum); }
+BEFORE="$(grubsum)"
+OSNOVA_ROOT="$GR" backup_grub_files "$TMP/grubbak"; eq "$?" 0 "backup_grub_files"
+sed -i '/^GRUB_DEFAULT=/d' "$GR/etc/default/grub"
+printf 'GRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=y\nGRUB_TIMEOUT=5\n' >> "$GR/etc/default/grub"
+printf '#!/bin/sh\nexec tail -n +3 $0\nmenuentry "OsNova-Debian13" { true }\n' > "$GR/etc/grub.d/40_custom"
+printf 'saved_entry=OsNova-Debian13\nnext_entry=OsNova-Debian13\n' > "$GR/boot/grub/grubenv"
+mkdir -p "$GR/boot/grub2"; echo x > "$GR/boot/grub2/grubenv"
+OSNOVA_ROOT="$GR" restore_grub_files "$TMP/grubbak"; eq "$?" 0 "restore_grub_files"
+eq "$(grubsum)" "$BEFORE" "GRUB files exactly as before (one created by the change removed)"
+
+GRUBSEC="$(sed -n '/^if \[ "$OS_TYPE" = "debian" \]; then$/,/^fi$/p' "$SCRIPT" | sed -n '/Patching GRUB/,/^fi$/p')"
+line() { grep -n -m1 -F -- "$1" <<<"$GRUBSEC" | cut -d: -f1; }
+yes_ test "$(line 'backup_grub_files "$GRUB_BACKUP"')" -lt "$(line 'cat > /etc/grub.d/40_custom')"
+yes_ test "$(line 'backup_grub_files "$GRUB_BACKUP"')" -lt "$(line "sed -i '/^GRUB_DEFAULT=/d'")"
+yes_ test "$(line "trap 'undo_grub_changes; cleanup' EXIT")" -lt "$(line 'cat > /etc/grub.d/40_custom')"
+case "$GRUBSEC" in *'did not make it'*undo_grub_changes*'exit 1'*) ok ;; *) fail "failed entry check does not undo" ;; esac
+case "$(sed -n '/^revert_debian_grub() {/,/^}/p' "$SCRIPT")" in *undo_grub_changes*) ok ;; *) fail "revert does not undo" ;; esac
+yes_ test "$(grep -n '^revert_debian_grub() {' "$SCRIPT" | cut -d: -f1)" -lt "$(grep -n 'trap revert_debian_grub INT TERM' "$SCRIPT" | cut -d: -f1)"
+eq "$(grep -B1 -m1 '^    reboot -f$' "$SCRIPT" | head -n1 | xargs)" "trap cleanup EXIT # committed: the installer entry stays" "EXIT trap reset before the reboot"
 
 # --- Version and changelog ----------------------------------------------------
 V="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$SCRIPT")"

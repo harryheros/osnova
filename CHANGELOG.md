@@ -2,6 +2,40 @@
 
 Releases, newest first.
 
+## 2.3.4 (2026-12-01)
+
+- **Ubuntu: the image is held in memory while it is written.** The cloud
+  image is written over the same disk that holds the downloaded file, so
+  the write must never read the file back from that disk. 2.3.2 relied on
+  the file staying in the page cache, which a host with too little memory
+  cannot do (the 593 MB 24.04 image on a 512 MB VPS), and the loop-device
+  path (hosts without the nbd module) did not even read it beforehand: the
+  write could read blocks it had already replaced and leave a disk that
+  does not boot. The image is now copied into a tmpfs, a raw image
+  compressed to qcow2 on the way, with swap turned off first (it may be on
+  that disk). Too little memory stops the install, before the confirmation
+  when the image's size is known from the server and in any case before
+  the disk is touched, and suggests Debian (`-d`).
+- **Ctrl+C stops OsNova.** Ctrl+C only ran the cleanup and the script then
+  went on: in the Ubuntu countdown, which says it aborts safely, it went on
+  into the write step with the image already deleted, remounted the root
+  filesystem read-only and stopped there. Ctrl+C now ends the script with
+  "Aborted. The disk has NOT been erased."
+- **Debian: an abort puts GRUB back exactly as it was.** Ctrl+C in the
+  countdown removed only the installer's menu entry: `GRUB_DEFAULT=saved`,
+  `GRUB_DISABLE_SUBMENU`, the 5-second menu and the disabled OS prober
+  stayed in `/etc/default/grub`, and the host's own
+  `/etc/grub.d/40_custom` had been overwritten. The GRUB files are now
+  saved before they are changed and restored (the boot configuration
+  regenerated) on Ctrl+C at any point from the first change, when a step
+  fails, and when the installer entry does not make it into the boot
+  configuration.
+- Cancelling at the confirmation no longer says "No changes were made":
+  the tools OsNova needs have been installed by then. It says the disk was
+  not touched.
+- Offline tests for all of the above (`tests/test_reinstall.sh`, 124
+  checks).
+
 ## 2.3.3 (2026-11-29)
 
 - **Debian/Ubuntu hosts: broken packages are repaired before OsNova

@@ -2,7 +2,7 @@
 
 > Deterministic OS reinstallation for VPS and bare-metal servers.
 
-[![Version](https://img.shields.io/badge/version-v2.3.3-blue.svg)](https://github.com/harryheros/osnova/releases)
+[![Version](https://img.shields.io/badge/version-v2.3.4-blue.svg)](https://github.com/harryheros/osnova/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](#license)
 [![CI](https://github.com/harryheros/osnova/actions/workflows/ci.yml/badge.svg)](https://github.com/harryheros/osnova/actions/workflows/ci.yml)
 [![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey.svg)](#quick-start)
@@ -15,11 +15,11 @@ OsNova reinstalls Debian or Ubuntu from the running system, using only official 
 Use only on systems you own or are authorized to manage.
 
 > [!WARNING]
-> OsNova **erases the target disk**. All data on it is permanently destroyed. The target is the disk holding the running root filesystem; every disk is listed, with the target marked, before you confirm. Ctrl+C during the final countdown aborts safely.
+> OsNova **erases the target disk**. All data on it is permanently destroyed. The target is the disk holding the running root filesystem; every disk is listed, with the target marked, before you confirm. Ctrl+C at any point before the disk is written stops OsNova; during the final countdown it also puts GRUB back as it was.
 
 ## Quick start
 
-Requirements: root, Bash, x86_64, a full virtual machine (KVM, Xen, VMware, Hyper-V) or bare metal. OpenVZ / LXC containers cannot be reinstalled from inside.
+Requirements: root, Bash, x86_64, a full virtual machine (KVM, Xen, VMware, Hyper-V) or bare metal. OpenVZ / LXC containers cannot be reinstalled from inside. Ubuntu needs enough free memory to hold its image (about 600 MB for 24.04, plus 128 MB to spare); Debian has no such need.
 
 ```bash
 # Review first
@@ -75,7 +75,7 @@ Works from Debian, Ubuntu and RHEL-family hosts (CentOS, Rocky, Alma), on BIOS a
 
 **Debian**: downloads the official netboot installer, adds an automated preseed, boots into it once through a temporary GRUB entry, and installs unattended.
 
-**Ubuntu**: downloads the official cloud image, verifies it against Ubuntu's `SHA256SUMS`, configures it (password, SSH, network, DNS), then writes it over the disk with direct I/O and reboots.
+**Ubuntu**: downloads the official cloud image, verifies it against Ubuntu's `SHA256SUMS`, configures it (password, SSH, network, DNS), copies it into memory (the disk it is written over also holds the downloaded file), then writes it over the disk with direct I/O and reboots.
 
 Both paths:
 
