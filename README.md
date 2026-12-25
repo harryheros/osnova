@@ -93,4 +93,4 @@ Release history: [CHANGELOG.md](./CHANGELOG.md).
 
 [GPL-3.0](./LICENSE): free to use, modify and share; modified versions you distribute stay under GPL-3.0.
 
-Part of the [Nova infrastructure toolkit](https://github.com/harryheros).
+Part of the [Nova family](https://github.com/harryheros).

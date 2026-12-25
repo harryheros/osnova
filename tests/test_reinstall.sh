@@ -408,7 +408,7 @@ eq "$UNEVEN" "" "README tables with uneven cells"
 yes_ grep -qF "img.shields.io/badge/version-v${V}-blue" "$README"
 no_  grep -q 'img.shields.io/github/' "$README"
 no_  grep -qi 'novaod' "$README"                         # a free tool: no commercial licensing
-eq "$(tail -n 1 "$README")" "Part of the [Nova infrastructure toolkit](https://github.com/harryheros)." "README last line"
+eq "$(tail -n 1 "$README")" "Part of the [Nova family](https://github.com/harryheros)." "README last line"
 # Every #anchor link points at a heading (GitHub's slug: lowercase, spaces to
 # hyphens, punctuation dropped).
 SLUGS="$(grep -E '^#{1,6} ' "$README" | sed -E 's/^#+ //; s/`//g' | tr '[:upper:]' '[:lower:]' \
