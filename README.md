@@ -2,7 +2,7 @@
 
 > Deterministic OS reinstallation for VPS and bare-metal servers.
 
-[![Version](https://img.shields.io/badge/version-v2.3.5-blue.svg)](https://github.com/harryheros/osnova/releases)
+[![Version](https://img.shields.io/badge/version-v2.3.6-blue.svg)](https://github.com/harryheros/osnova/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](#license)
 [![CI](https://github.com/harryheros/osnova/actions/workflows/ci.yml/badge.svg)](https://github.com/harryheros/osnova/actions/workflows/ci.yml)
 [![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey.svg)](#quick-start)
@@ -19,7 +19,7 @@ Use only on systems you own or are authorized to manage.
 
 ## Quick start
 
-Requirements: root, Bash, x86_64, a full virtual machine (KVM, Xen, VMware, Hyper-V) or bare metal. OpenVZ / LXC containers cannot be reinstalled from inside. Ubuntu needs enough free memory to hold its image (about 600 MB for 24.04, plus 128 MB to spare); Debian has no such need.
+Requirements: root, Bash, x86_64, a full virtual machine (KVM, Xen, VMware, Hyper-V) or bare metal. OpenVZ / LXC containers cannot be reinstalled from inside. Ubuntu needs enough free memory to hold its image (about 600 MB for 24.04, plus 128 MB to spare); the Debian installer needs 512 MB in total.
 
 ```bash
 # Review first
@@ -48,7 +48,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/harryheros/osnova/main/os/re
 | `-u 22\|24\|26` | Install Ubuntu | 24 |
 | `-p PASSWORD` | Root password | Random, 20 characters |
 | `--port PORT` | SSH port | 22 |
-| `--dns "IP1 IP2"` | DNS servers, IPv4 or IPv6 | `8.8.8.8 8.8.4.4` |
+| `--dns "IP1 IP2"` | DNS servers, IPv4 or IPv6 | `1.1.1.1 1.0.0.1` |
 | `--disk /dev/XXX` | Target disk | The disk holding `/` |
 | `-f`, `--force` | Skip the confirmation prompt | — |
 | `-v`, `-h` | Show the version, or help | — |
@@ -73,14 +73,14 @@ Works from Debian, Ubuntu and RHEL-family hosts (CentOS, Rocky, Alma), on BIOS a
 
 ## How it works
 
-**Debian**: downloads the official netboot installer, adds an automated preseed, boots into it once through a temporary GRUB entry, and installs unattended. The installer recognises the target disk by its content, not by its name.
+**Debian**: downloads the official netboot installer, adds an automated preseed, boots into it once through a temporary GRUB entry, and installs unattended. The installer recognizes the target disk by its content, not by its name, and uses the network card the address belongs to.
 
 **Ubuntu**: downloads the official cloud image, verifies it against Ubuntu's `SHA256SUMS` (no checksum, no install), configures it (password, SSH, network, DNS), copies it into memory (the disk it is written over also holds the downloaded file), then writes it over the disk with direct I/O and reboots.
 
 Both paths:
 
 - Reuse the current static IPv4, and IPv6 when it works; broken IPv6 is disabled instead of hanging the install.
-- Bind the network configuration to the NIC's MAC address, in the installer too, safe on multi-NIC hosts.
+- Bind the network configuration to the NIC's MAC address, safe on multi-NIC hosts.
 - Route the gateway on-link when it lies outside the subnet (e.g. /32, /128).
 - Enable root SSH login with password, and FQ + BBR.
 - Check free space, disk size and memory before asking for confirmation.

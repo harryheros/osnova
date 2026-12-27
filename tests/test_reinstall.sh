@@ -54,6 +54,13 @@ no_  is_ipv4 1.1.1.01
 # The options end with -v, which prints the version and stops.
 eq "$(bash "$SCRIPT" --dns ' , ' -v | grep -c 'cannot be empty')" 1 "an empty DNS list is refused"
 
+# One default for DNS everywhere: the script, its help and the README (table
+# and example), which until 2.3.5 named different servers.
+DEF="$(sed -n 's/^DEFAULT_DNS="\(.*\)"$/\1/p' "$SCRIPT")"
+eq "$DEF" "1.1.1.1 1.0.0.1" "default DNS servers"
+eq "$(bash "$SCRIPT" -h | grep -c -- "--dns .*default: $DEF")" 1 "default DNS servers in the help"
+eq "$(grep -oE '[0-9]+(\.[0-9]+){3}' "$ROOT/README.md" | sort -u | xargs)" "1.0.0.1 1.1.1.1" "the README names no other server"
+
 # --- Address arithmetic -------------------------------------------------------
 eq "$(prefix_to_mask 24)" 255.255.255.0 "prefix_to_mask 24"
 eq "$(prefix_to_mask 20)" 255.255.240.0 "prefix_to_mask 20"

@@ -2,6 +2,14 @@
 
 Releases, newest first.
 
+## 2.3.6 (2026-12-26)
+
+- **The default DNS servers are `1.1.1.1 1.0.0.1`** (they were
+  `8.8.8.8 8.8.4.4`), the same as in the README's example. `--dns` works as
+  before.
+- README: the memory the Debian installer needs, and which path the note on
+  several network cards belongs to.
+
 ## 2.3.5 (2026-12-26)
 
 - **Ubuntu: a dropped SSH connection no longer interrupts the write.** While

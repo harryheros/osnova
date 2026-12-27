@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Project: OsNova - System Deployment & Reinstallation Engine
-# Version: 2.3.5
+# Version: 2.3.6
 # Description: BIOS + UEFI compatible automated network installer
 #              for Debian and Ubuntu systems on VPS and bare-metal servers.
 #
@@ -23,10 +23,11 @@ OS_TYPE="debian"
 RELEASE=""
 SSH_PORT="22"
 ROOT_PASS=""
-VERSION="2.3.5"
+VERSION="2.3.6"
 TARGET_DISK=""
 PASSWORD_WAS_GENERATED=0
-DNS_SERVERS="8.8.8.8 8.8.4.4"
+DEFAULT_DNS="1.1.1.1 1.0.0.1"
+DNS_SERVERS="$DEFAULT_DNS"
 FORCE_MODE=0
 IPV6_USABLE=1
 
@@ -525,7 +526,7 @@ show_help() {
     echo -e "  ${YELLOW}-u [22|24|26]${NC}           Install Ubuntu (default: 24)"
     echo -e "  ${YELLOW}-p PASSWORD${NC}             Set root password (optional)"
     echo -e "  ${YELLOW}-port PORT, --port PORT${NC} Set SSH port (default: 22)"
-    echo -e "  ${YELLOW}--dns \"IP1 IP2\"${NC}         Set DNS servers (default: 8.8.8.8 8.8.4.4)"
+    echo -e "  ${YELLOW}--dns \"IP1 IP2\"${NC}         Set DNS servers (default: ${DEFAULT_DNS})"
     echo -e "  ${YELLOW}--disk /dev/XXX${NC}         Target disk (default: the disk holding /)"
     echo -e "  ${YELLOW}-f, --force${NC}             Skip confirmation prompt"
     echo -e "  ${YELLOW}-v, --version${NC}           Show version info"
@@ -924,7 +925,7 @@ if [ "$IPV6_USABLE" -eq 0 ] || [ -z "$V_IP6" ] || [ -z "$V_GATEWAY6" ]; then
     DNS_V4_ONLY=""
     for d in $DNS_SERVERS; do is_ipv4 "$d" && DNS_V4_ONLY="${DNS_V4_ONLY:+$DNS_V4_ONLY }$d"; done
     if [ "$DNS_V4_ONLY" != "$DNS_SERVERS" ]; then
-        [ -z "$DNS_V4_ONLY" ] && DNS_V4_ONLY="8.8.8.8 8.8.4.4"
+        [ -z "$DNS_V4_ONLY" ] && DNS_V4_ONLY="$DEFAULT_DNS"
         echo -e "${YELLOW}No working IPv6 on this host — using IPv4 DNS only: ${DNS_V4_ONLY}${NC}"
         DNS_SERVERS="$DNS_V4_ONLY"
     fi
@@ -1206,7 +1207,7 @@ PRESEEDEOF
     # The installer needs an IPv4 resolver (IPv6 may be disabled for it).
     FIRST_DNS=""
     for d in $DNS_SERVERS; do is_ipv4 "$d" && { FIRST_DNS="$d"; break; }; done
-    [ -z "$FIRST_DNS" ] && FIRST_DNS="8.8.8.8"
+    [ -z "$FIRST_DNS" ] && FIRST_DNS="${DEFAULT_DNS%% *}"
     cat >> "${WORKDIR}/preseed.cfg" <<EOF
 d-i netcfg/get_ipaddress string ${V_IP}
 d-i netcfg/get_netmask string ${V_NETMASK}
