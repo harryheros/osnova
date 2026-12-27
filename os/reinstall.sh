@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Project: OsNova - System Deployment & Reinstallation Engine
-# Version: 2.3.4
+# Version: 2.3.5
 # Description: BIOS + UEFI compatible automated network installer
 #              for Debian and Ubuntu systems on VPS and bare-metal servers.
 #
@@ -23,7 +23,7 @@ OS_TYPE="debian"
 RELEASE=""
 SSH_PORT="22"
 ROOT_PASS=""
-VERSION="2.3.4"
+VERSION="2.3.5"
 TARGET_DISK=""
 PASSWORD_WAS_GENERATED=0
 DNS_SERVERS="8.8.8.8 8.8.4.4"
@@ -52,19 +52,23 @@ is_ipv4() {
     local ip="$1" o
     [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
     for o in "${BASH_REMATCH[@]:1}"; do
-        [ "$((10#$o))" -le 255 ] || return 1
+        # No leading zeros: netplan and systemd-networkd refuse them.
+        [[ "$o" = 0 || "$o" != 0* ]] && [ "$o" -le 255 ] || return 1
     done
 }
 
+# Eight groups of up to four hex digits, or fewer with one "::" standing for
+# the rest. A bad address must stop here: netplan drops the whole file over
+# one, and the installed system comes up without any network.
 is_ipv6() {
-    # Structural check (hex groups, at most one "::"); full validation is
-    # left to the consumers, which reject malformed values loudly.
-    local ip="$1"
-    [[ "$ip" == *:* ]] || return 1
-    [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-    [[ "$ip" != *:::* ]] || return 1
-    local dc="${ip//[^:]/}"; [ "${#dc}" -le 7 ] || return 1
-    [ "$(grep -o '::' <<<"$ip" | wc -l)" -le 1 ]
+    local ip="$1" g='[0-9A-Fa-f]{1,4}' colons="${1//[^:]/}"
+    [[ "$ip" =~ ^$g(:$g){7}$ ]] && return 0
+    [[ "$ip" =~ ^($g(:$g)*)?::($g(:$g)*)?$ ]] || return 1
+    # The "::" stands for at least one group: at most seven others.
+    case "$ip" in
+        ::*|*::) [ "${#colons}" -le 8 ] ;;
+        *)       [ "${#colons}" -le 7 ] ;;
+    esac
 }
 
 # --- IPv4 / IPv6 arithmetic ---------------------------------------------------
@@ -194,20 +198,41 @@ detect_root_disk() {
     echo "/dev/$disks"
 }
 
-# Legacy heuristic (v2.2), only used when the root disk cannot be derived.
-detect_disk_fallback() {
-    local dev sys="${OSNOVA_SYS_BLOCK:-/sys/block}"   # override for tests only
-    if [ -d "$sys" ]; then
-        for dev in "$sys"/*; do
-            dev="${dev##*/}"
-            case "$dev" in sd*|vd*|xvd*|nvme*|hd*) ;; *) continue ;; esac
-            if [ -f "$sys/$dev/removable" ] && [ "$(cat "$sys/$dev/removable")" = "0" ]; then
-                echo "/dev/$dev"; return 0
-            fi
-        done
+# What the start of the target disk holds (its partition tables: MBR, GPT
+# header and entries), as a checksum. The installer's kernel may number the
+# disks differently, so /dev/sda there can be another disk than /dev/sda
+# here; find_target_disk, below, looks for this content instead of the name.
+disk_fingerprint() {   # DISK
+    dd if="$1" bs=512 count=34 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+
+# Runs inside the Debian installer (busybox sh): prints the disk whose start
+# matches; of several alike (cloned RAID members), the one with the same name.
+# A single disk leaves nothing to confuse and is taken as it is. Otherwise it
+# fails, and the caller erases nothing.
+write_find_target_disk() {   # FILE FINGERPRINT NAME
+    cat > "$1" <<'FINDEOF'
+#!/bin/sh
+SYS="${OSNOVA_SYS_BLOCK:-/sys/block}" DEV="${OSNOVA_DEV:-/dev}"
+disks=0 matches=0 only="" match="" same=""
+for d in "$SYS"/*; do
+    n="${d##*/}"
+    case "$n" in loop*|ram*|zram*|sr*|fd*|dm-*|md*|nbd*) continue ;; esac
+    [ "$(cat "$d/size" 2>/dev/null)" -gt 0 ] 2>/dev/null || continue
+    f="$DEV/$(echo "$n" | tr '!' '/')"
+    [ -e "$f" ] || continue
+    disks=$((disks + 1)); only="$f"
+    if [ "$(dd if="$f" bs=512 count=34 2>/dev/null | sha256sum | cut -d' ' -f1)" = "@FINGERPRINT@" ]; then
+        matches=$((matches + 1)); match="$f"
+        [ "$n" = "@NAME@" ] && same="$f"
     fi
-    dev=$(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk" && $1 !~ /^(loop|nbd|ram|zram)/ {print $1; exit}')
-    [ -n "$dev" ] && echo "/dev/$dev"
+done
+if [ "$matches" -eq 1 ]; then echo "$match"; exit 0; fi
+if [ -n "$same" ]; then echo "$same"; exit 0; fi
+if [ "$disks" -eq 1 ]; then echo "$only"; exit 0; fi
+exit 1
+FINDEOF
+    sed -i -e "s/@FINGERPRINT@/$2/" -e "s/@NAME@/$3/" "$1"
 }
 
 # MAC address to match the NIC in the new system. The installed system may
@@ -448,6 +473,42 @@ restore_grub_files() {   # DIR
     return "$rc"
 }
 
+# --- One OsNova at a time -----------------------------------------------------
+# Two runs would change the same GRUB files and disk. The kernel drops the
+# lock when the process ends, however it ends.
+take_lock() {
+    local f="${OSNOVA_LOCK:-/run/osnova.lock}"
+    command -v flock >/dev/null 2>&1 || return 0
+    { exec 9>"$f"; } 2>/dev/null || return 0
+    flock -n 9
+}
+
+# --- NBD ----------------------------------------------------------------------
+# A network block device nobody uses. Until 2.3.4 OsNova took /dev/nbd0 and
+# disconnected whatever was there, also when it was merely cancelled.
+free_nbd_device() {
+    local d n sys="${OSNOVA_SYS_BLOCK:-/sys/block}"
+    for d in "$sys"/nbd*; do
+        n="${d##*/}"
+        [ -e "$d/pid" ] && continue
+        [ "$(cat "$d/size" 2>/dev/null)" = 0 ] || continue
+        _is_blk "/dev/$n" && { echo "/dev/$n"; return 0; }
+    done
+    return 1
+}
+
+# Disconnect, and wait until qemu-nbd has written its last changes to the
+# image file and is gone: the file is copied right afterwards.
+release_nbd() {   # DEVICE IMAGE
+    local i
+    qemu-nbd --disconnect "$1" >/dev/null 2>&1 || return 1
+    for ((i = 0; i < 60; i++)); do
+        pgrep -f "qemu-nbd.*$2" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+    return 1
+}
+
 # Allow tests to load only the helpers above.
 # shellcheck disable=SC2317  # exit is reached when the script is executed
 if [ "${OSNOVA_LIB_ONLY:-0}" = "1" ]; then return 0 2>/dev/null || exit 0; fi
@@ -584,6 +645,9 @@ while [[ "$#" -gt 0 ]]; do
                 echo -e "${RED}Error: DNS cannot be empty.${NC}"; exit 1
             fi
             DNS_SERVERS="$(echo "$2" | tr ',' ' ' | xargs)"
+            if [ -z "$DNS_SERVERS" ]; then
+                echo -e "${RED}Error: DNS cannot be empty.${NC}"; exit 1
+            fi
             for d in $DNS_SERVERS; do
                 if ! is_ipv4 "$d" && ! is_ipv6 "$d"; then
                     echo -e "${RED}Error: Invalid DNS server '$d' (expected an IPv4 or IPv6 address).${NC}"; exit 1
@@ -628,7 +692,12 @@ fi
 # --- Run environment checks (root, arch, container) ---
 check_env
 
-clear
+if ! take_lock; then
+    echo -e "${RED}Error: another OsNova is already running on this system.${NC}"
+    exit 1
+fi
+
+clear 2>/dev/null || true   # fails without a terminal type (ssh host 'bash ...')
 echo -e "${CYAN}"
 cat << "ASCIIEOF"
    ____  _____ _   __                 
@@ -717,20 +786,22 @@ fi
 echo -e "\n${BOLD}${CYAN}Step: Detecting environment and network...${NC}"
 
 # --- Cleanup trap ---
+# Only what this run made is undone. Until 2.3.4 the names were fixed and
+# cleanup ran whenever OsNova ended, so cancelling at the confirmation
+# removed another run's files and disconnected /dev/nbd0 from its user.
 LOOP_DEVS=""
-IMAGE_RAM_DIR="/tmp/osnova_image"
+NBD_DEV=""
+WORKDIR=""         # private to this run, made after the confirmation
+IMAGE_RAM_DIR=""
 cleanup() {
-    umount /tmp/img_root_mnt 2>/dev/null || true
-    umount "$IMAGE_RAM_DIR" 2>/dev/null || true
+    local d
     if [ "$SWAP_TURNED_OFF" -eq 1 ]; then swapon -a 2>/dev/null || true; fi
-    umount /tmp/efi_fix_mnt  2>/dev/null || true
-    qemu-nbd --disconnect /dev/nbd0 2>/dev/null || true
+    [ -n "$WORKDIR" ] || return 0
+    for d in root ram efi; do umount "$WORKDIR/$d" 2>/dev/null || true; done
+    if [ -n "$NBD_DEV" ]; then qemu-nbd --disconnect "$NBD_DEV" >/dev/null 2>&1 || true; fi
     for d in $LOOP_DEVS; do losetup -d "$d" 2>/dev/null || true; done
-    # Large temporary images (only reached on failure/abort — the trap is
-    # removed before the final disk write).
-    rm -f /var/tmp/ubuntu-cloud.img /var/tmp/ubuntu-cloud.raw 2>/dev/null || true
-    # Clean temporary work directory
-    rm -rf /var/tmp/osnova 2>/dev/null || true
+    # --one-file-system: never descend into something that is still mounted.
+    rm -rf --one-file-system "$WORKDIR" 2>/dev/null || true
 }
 # A trap on INT only runs its command and the script then goes on: until
 # 2.3.3 Ctrl+C ran cleanup and the script carried on (in the Ubuntu
@@ -747,6 +818,7 @@ if [ -n "$TARGET_DISK" ]; then
         lsblk -dno NAME,SIZE,TYPE,MODEL 2>/dev/null | awk '$3=="disk"' | sed 's/^/        /'
         exit 1
     fi
+    REAL_DISK="$(readlink -f "$REAL_DISK")"   # /dev/disk/by-id/... -> /dev/vda
 else
     REAL_DISK="$(detect_root_disk || true)"
     case "$REAL_DISK" in
@@ -756,13 +828,10 @@ else
             exit 1
             ;;
         "")
-            REAL_DISK="$(detect_disk_fallback || true)"
-            if [ -z "$REAL_DISK" ]; then
-                echo -e "${RED}Error: Could not determine the system disk. Use --disk /dev/XXX.${NC}"
-                exit 1
-            fi
-            echo -e "${YELLOW}Warning: could not trace / to a disk; guessed ${REAL_DISK}.${NC}"
-            echo -e "${YELLOW}If this is wrong, answer anything but 'yes' below and rerun with --disk.${NC}"
+            echo -e "${RED}Error: could not tell which disk holds the running system.${NC}"
+            lsblk -dno NAME,SIZE,TYPE,MODEL 2>/dev/null | awk '$3=="disk"' | sed 's/^/        /'
+            echo -e "${YELLOW}Choose the disk to erase explicitly with --disk /dev/XXX.${NC}"
+            exit 1
             ;;
     esac
 fi
@@ -782,6 +851,8 @@ fi
 
 # First global address on the interface (cloud VPS often add aliases).
 V_CIDR=$(ip -4 -o addr show dev "$INTERFACE" scope global 2>/dev/null | awk '{print $4; exit}')
+# "inet A peer B/32": a point-to-point address is shown without a prefix.
+case "$V_CIDR" in ""|*/*) ;; *) V_CIDR="$V_CIDR/32" ;; esac
 V_IP="${V_CIDR%/*}"
 V_PREFIX="${V_CIDR#*/}"
 
@@ -804,6 +875,7 @@ fi
 # interface are carried over.
 V_CIDR6=$(ip -6 -o addr show dev "$INTERFACE" scope global 2>/dev/null \
           | grep -v -e temporary -e deprecated -e tentative | awk '{print $4; exit}')
+case "$V_CIDR6" in ""|*/*) ;; *) V_CIDR6="$V_CIDR6/128" ;; esac
 V_IP6="${V_CIDR6%/*}"
 V_PREFIX6="${V_CIDR6#*/}"
 ROUTE6=$(ip -6 route show default dev "$INTERFACE" 2>/dev/null | head -n1)
@@ -951,8 +1023,8 @@ if [ "$FORCE_MODE" -eq 0 ]; then
     fi
 fi
 
-WORKDIR="/var/tmp/osnova"
-rm -rf "$WORKDIR" && mkdir -p "$WORKDIR"
+WORKDIR="$(mktemp -d /var/tmp/osnova.XXXXXX)"
+IMAGE_RAM_DIR="$WORKDIR/ram"
 
 # ==============================================================================
 # DEBIAN INSTALLATION PATH
@@ -1085,6 +1157,14 @@ ${NETWORKD_ROUTE4}
 ${NETWORKD_IPV6_BLOCK}
 EOF
 
+# The DNS= lines above are for systemd-resolved, which Debian does not install.
+# Without it /etc/resolv.conf counts, and the installer put only the first
+# server there.
+if [ ! -L /etc/resolv.conf ]; then
+    sed -i '/^nameserver /d' /etc/resolv.conf 2>/dev/null || true
+    printf 'nameserver %s\\n' ${DNS_SERVERS} >> /etc/resolv.conf
+fi
+
 if [ -n "${IPV6_SYSCTL}" ]; then
     printf '%s\n' "${IPV6_SYSCTL}" > /etc/sysctl.d/99-osnova-ipv6.conf
 fi
@@ -1168,14 +1248,22 @@ d-i pkgsel/upgrade select none
 # disk. On VPS that were previously provisioned with LVM or software RAID,
 # partman otherwise stops to ask about active volume groups / md arrays —
 # a prompt that priority=critical cannot auto-answer, causing a silent hang.
+#
+# The disk is found by its content, not by its name here (${REAL_DISK}): the
+# installer's kernel may name the disks in another order. If it cannot be
+# told, nothing is erased and the machine boots its present system again.
 d-i partman/early_command string \
-    disk="${REAL_DISK}"; \
+    if ! disk="\$(sh /find-target-disk.sh)"; then \
+        logger -t osnova "target disk not found, rebooting without changes"; \
+        sync; sleep 5; reboot; sleep 60; reboot -f; exit 1; \
+    fi; \
+    debconf-set partman-auto/disk "\$disk"; \
+    debconf-set grub-installer/bootdev "\$disk"; \
     vgchange -an 2>/dev/null || true; \
     for v in \$(pvs --noheadings -o pv_name 2>/dev/null | grep "\$disk"); do pvremove -ff -y "\$v" 2>/dev/null || true; done; \
     mdadm --stop --scan 2>/dev/null || true; \
     wipefs -a "\$disk" 2>/dev/null || true
 
-d-i partman-auto/disk string ${REAL_DISK}
 d-i partman-auto/method string regular
 d-i partman-lvm/device_remove_lvm boolean true
 d-i partman-md/device_remove_md boolean true
@@ -1189,7 +1277,9 @@ d-i partman/confirm_nooverwrite boolean true
 
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/with_other_os boolean true
-d-i grub-installer/bootdev string ${REAL_DISK}
+# Firmware that keeps no boot entries (UEFI on many clouds) starts
+# EFI/BOOT/BOOTX64.EFI; without it the new system would not boot there.
+d-i grub-installer/force-efi-extra-removable boolean true
 
 d-i passwd/make-user boolean false
 EOF
@@ -1223,13 +1313,24 @@ PRESEEDTAILEOF
     cp "${WORKDIR}/post-install.sh" ./post-install.sh
     mkdir -p ./preseed && cp "${WORKDIR}/post-install.sh" ./preseed/post-install.sh
     chmod +x ./post-install.sh ./preseed/post-install.sh
+    write_find_target_disk ./find-target-disk.sh "$(disk_fingerprint "$REAL_DISK")" "${REAL_DISK##*/}"
+    if [ "$(sh ./find-target-disk.sh)" != "$REAL_DISK" ]; then
+        echo -e "${RED}Error: ${REAL_DISK} cannot be told from the other disks, so the installer could take the wrong one.${NC}"
+        echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+        exit 1
+    fi
 
-    rm -f /boot/vmlinuz-*osnova /boot/initrd-*osnova.gz 2>/dev/null
-    find . | cpio -H newc -o 2>/dev/null | gzip -1 > "/boot/initrd-debian${RELEASE}-osnova.gz"
-    cp "${WORKDIR}/debian-installer/amd64/linux" "/boot/vmlinuz-debian${RELEASE}-osnova"
+    # Not "vmlinuz-...": grub-mkconfig lists every file of that name as a kernel
+    # of the present system, and sorted this one first. Until 2.3.4 Ctrl+C in
+    # the countdown left a menu that started with the removed installer kernel,
+    # so the next reboot stopped in GRUB.
+    KERNEL_PATH="/boot/osnova-debian${RELEASE}.linux"
+    INITRD_PATH="/boot/osnova-debian${RELEASE}.initrd.gz"
+    rm -f /boot/vmlinuz-*osnova /boot/initrd-*osnova.gz /boot/osnova-debian* 2>/dev/null
+    # It holds the root password: readable by root only.
+    (umask 077; find . | cpio -H newc -o 2>/dev/null | gzip -1 > "$INITRD_PATH")
+    cp "${WORKDIR}/debian-installer/amd64/linux" "$KERNEL_PATH"
 
-    KERNEL_PATH="/boot/vmlinuz-debian${RELEASE}-osnova"
-    INITRD_PATH="/boot/initrd-debian${RELEASE}-osnova.gz"
     NET_APPEND="netcfg/disable_autoconfig=true netcfg/get_ipaddress=${V_IP} netcfg/get_netmask=${V_NETMASK} netcfg/get_gateway=${V_GATEWAY} netcfg/get_nameservers=${FIRST_DNS} netcfg/confirm_static=true netcfg/get_hostname=debian netcfg/get_domain=localdomain"
     MIRROR_APPEND="mirror/http/hostname=${MIRROR_HOST} mirror/http/directory=/debian mirror/suite=${REL_NAME}"
     # If IPv6 was found unusable (address present but unreachable), disable it at
@@ -1241,7 +1342,10 @@ PRESEEDTAILEOF
     if [ "$IPV6_USABLE" -eq 0 ]; then
         IPV6_APPEND="ipv6.disable=1"
     fi
-    KERNEL_APPEND="auto=true priority=critical file=/preseed.cfg locale=en_US.UTF-8 keymap=us hostname=debian domain=localdomain ${NET_APPEND} ${MIRROR_APPEND} ${IPV6_APPEND} vga=788 --- quiet"
+    # With several NICs the installer would pick the first one with a link.
+    BOOTIF_APPEND=""
+    if [ -n "$NIC_MAC" ]; then BOOTIF_APPEND="BOOTIF=01-${NIC_MAC//:/-}"; fi
+    KERNEL_APPEND="auto=true priority=critical file=/preseed.cfg locale=en_US.UTF-8 keymap=us hostname=debian domain=localdomain ${NET_APPEND} ${MIRROR_APPEND} ${IPV6_APPEND} ${BOOTIF_APPEND} vga=788 --- quiet"
     GRUB_TITLE="OsNova-Debian${RELEASE}"
 }
 
@@ -1251,39 +1355,37 @@ PRESEEDTAILEOF
 # ==============================================================================
 install_ubuntu() {
     echo -e "\n${BOLD}${CYAN}Step: Installing Ubuntu via cloud image...${NC}"
-    IMG_PATH="/var/tmp/ubuntu-cloud.img"
-    RAW_PATH="/var/tmp/ubuntu-cloud.raw"
-    # Remove stale images from any previous run (a resumed download from a
-    # different release URL would produce a spliced file).
-    rm -f "${IMG_PATH}" "${RAW_PATH}"
+    IMG_PATH="${WORKDIR}/ubuntu-cloud.img"
+    RAW_PATH="${WORKDIR}/ubuntu-cloud.raw"
     echo -e "${CYAN}Downloading Ubuntu ${FULL_VER} cloud image...${NC}"
-    wget --tries=3 --timeout=60 --show-progress -O "${IMG_PATH}" "${IMG_URL}"
+    wget --tries=3 --timeout=60 -O "${IMG_PATH}" "${IMG_URL}"
 
     # 1. Checksum against Ubuntu's published SHA256SUMS (same directory).
     echo -e "${CYAN}Verifying image checksum...${NC}"
     local sums expected actual
-    sums="$(wget -q -O - "${IMG_URL%/*}/SHA256SUMS" 2>/dev/null || true)"
+    sums="$(wget -q --tries=3 --timeout=30 -O - "${IMG_URL%/*}/SHA256SUMS" 2>/dev/null || true)"
     expected="$(awk -v f="$(basename "$IMG_URL")" '$2 == f || $2 == "*" f {print $1; exit}' <<<"$sums")"
-    if [ -n "$expected" ]; then
-        actual="$(sha256sum "${IMG_PATH}" | awk '{print $1}')"
-        if [ "$actual" != "$expected" ]; then
-            echo -e "${RED}Error: checksum mismatch — the download is corrupted or incomplete.${NC}"
-            rm -f "${IMG_PATH}"; exit 1
-        fi
-        echo -e "${GREEN}Checksum OK (SHA256SUMS).${NC}"
-    else
-        echo -e "${YELLOW}Warning: could not fetch SHA256SUMS; falling back to a structural check only.${NC}"
+    if [ -z "$expected" ]; then
+        echo -e "${RED}Error: could not fetch the image's checksum from Ubuntu, so the download cannot be verified.${NC}"
+        echo -e "${YELLOW}The disk has NOT been erased. Try again later.${NC}"
+        exit 1
     fi
+    actual="$(sha256sum "${IMG_PATH}" | awk '{print $1}')"
+    if [ "$actual" != "$expected" ]; then
+        echo -e "${RED}Error: checksum mismatch — the download is corrupted or incomplete.${NC}"
+        exit 1
+    fi
+    echo -e "${GREEN}Checksum OK (SHA256SUMS).${NC}"
 
     # 2. Structural check: must be a consistent qcow2 file.
     if ! qemu-img info "${IMG_PATH}" 2>/dev/null | grep -q 'file format: qcow2'; then
         echo -e "${RED}Error: Downloaded file is not a qcow2 image.${NC}"
         echo -e "${YELLOW}Most likely an incomplete download or an HTML error page from the mirror.${NC}"
-        rm -f "${IMG_PATH}"; exit 1
+        exit 1
     fi
     if ! qemu-img check "${IMG_PATH}" >/dev/null 2>&1; then
         echo -e "${RED}Error: Downloaded image failed integrity check.${NC}"
-        rm -f "${IMG_PATH}"; exit 1
+        exit 1
     fi
 
     # 3. The image must fit on the target disk.
@@ -1299,18 +1401,19 @@ install_ubuntu() {
     #    loop devices (Debian's "cloud" kernel and some provider kernels ship
     #    without the nbd module, and RHEL's qemu-img package has no qemu-nbd;
     #    v2.2 aborted in both cases).
-    if command -v qemu-nbd >/dev/null 2>&1 && modprobe nbd max_part=16 2>/dev/null && [ -b /dev/nbd0 ]; then
-        IMG_MODE="nbd"
+    #    A device in use by something else is left alone.
+    IMG_MODE="loop"
+    if command -v qemu-nbd >/dev/null 2>&1 && modprobe nbd max_part=16 2>/dev/null \
+            && NBD_DEV="$(free_nbd_device)"; then
         echo -e "${CYAN}Mounting image via NBD...${NC}"
-        sleep 1
-        qemu-nbd --disconnect /dev/nbd0 2>/dev/null || true
-        sleep 1
-        qemu-nbd --connect=/dev/nbd0 "${IMG_PATH}"
+        # 9>&-: qemu-nbd stays in the background and must not hold the lock.
+        if qemu-nbd --connect="$NBD_DEV" "${IMG_PATH}" 9>&-; then IMG_MODE="nbd"; else NBD_DEV=""; fi
+    fi
+    if [ "$IMG_MODE" = "nbd" ]; then
         sleep 2
-        IMG_ROOT=$(lsblk -lnpb -o NAME,FSTYPE,SIZE /dev/nbd0 2>/dev/null | awk '$2=="ext4"' | sort -nk3 | tail -n1 | awk '{print $1}')
-        IMG_EFI=$(lsblk -lnp -o NAME,FSTYPE /dev/nbd0 2>/dev/null | awk '$2=="vfat" {print $1; exit}')
+        IMG_ROOT=$(lsblk -lnpb -o NAME,FSTYPE,SIZE "$NBD_DEV" 2>/dev/null | awk '$2=="ext4"' | sort -nk3 | tail -n1 | awk '{print $1}')
+        IMG_EFI=$(lsblk -lnp -o NAME,FSTYPE "$NBD_DEV" 2>/dev/null | awk '$2=="vfat" {print $1; exit}')
     else
-        IMG_MODE="loop"
         local tmp_free_mb need_mb
         tmp_free_mb=$(df -Pm /var/tmp | awk 'NR==2 {print $4}')
         need_mb=$(( ${vsize:-4294967296} / 1048576 + 200 ))
@@ -1346,7 +1449,7 @@ install_ubuntu() {
         exit 1
     fi
 
-    ROOT_MNT="/tmp/img_root_mnt"
+    ROOT_MNT="${WORKDIR}/root"
     mkdir -p "${ROOT_MNT}"
     mount -t ext4 "${IMG_ROOT}" "${ROOT_MNT}"
 
@@ -1453,7 +1556,7 @@ EOF
 
     # 11. EFI fallback path (firmware without an NVRAM entry boots EFI/BOOT)
     if [ -n "$IMG_EFI" ] && [ -b "$IMG_EFI" ]; then
-        EFI_MNT="/tmp/efi_fix_mnt"
+        EFI_MNT="${WORKDIR}/efi"
         mkdir -p "${EFI_MNT}"
         if mount -t vfat "${IMG_EFI}" "${EFI_MNT}" 2>/dev/null; then
             mkdir -p "${EFI_MNT}/EFI/BOOT"
@@ -1469,7 +1572,12 @@ EOF
 
     # Release the image; the destructive write happens at the very end.
     if [ "$IMG_MODE" = "nbd" ]; then
-        qemu-nbd --disconnect /dev/nbd0
+        if ! release_nbd "$NBD_DEV" "$IMG_PATH"; then
+            echo -e "${RED}Error: could not detach the image from ${NBD_DEV}.${NC}"
+            echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+            exit 1
+        fi
+        NBD_DEV=""
         WRITE_SRC="${IMG_PATH}"; WRITE_FMT="qcow2"
     else
         for d in $LOOP_DEVS; do losetup -d "$d" 2>/dev/null || true; done
@@ -1507,8 +1615,16 @@ EOF
 # The running filesystem is first remounted read-only (sysrq "u") so it can
 # no longer flush logs/metadata on top of the new image — in v2.2 the image
 # was written first and the old system kept running for the countdown.
+#
+# From here on nothing may stop it half-way: a dropped SSH connection (which
+# sends HUP, and makes every later echo fail) or Ctrl+C would leave a disk
+# that holds neither system. Until 2.3.4 both did.
 ubuntu_write_and_reboot() {
+    set +e
+    trap - EXIT
+    trap '' INT TERM HUP PIPE   # ignored, by the commands started here too
     echo -e "\n${BOLD}${CYAN}Step: Writing Ubuntu to ${REAL_DISK} — do not interrupt...${NC}"
+    echo -e "${CYAN}It finishes and reboots by itself, even if this connection drops.${NC}"
     echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
     sync
     if [ -w /proc/sysrq-trigger ]; then
@@ -1518,7 +1634,11 @@ ubuntu_write_and_reboot() {
         mount -o remount,ro / 2>/dev/null || \
             echo -e "${YELLOW}Warning: could not remount / read-only; continuing.${NC}"
     fi
-    write_image "${WRITE_SRC}" "${WRITE_FMT}" "${REAL_DISK}"
+    if ! write_image "${WRITE_SRC}" "${WRITE_FMT}" "${REAL_DISK}"; then
+        echo -e "${RED}${BOLD}Error: writing ${REAL_DISK} failed; it no longer holds a complete system.${NC}"
+        echo -e "${RED}Do not reboot: this session still runs from memory. Reinstall from the provider's panel or a rescue system.${NC}"
+        exit 1
+    fi
     blockdev --flushbufs "${REAL_DISK}" 2>/dev/null || true
     # Move the GPT backup header to the real end of the (larger) disk.
     sgdisk -e "${REAL_DISK}" >/dev/null 2>&1 || true
@@ -1563,6 +1683,8 @@ mkconfig_targets() {
 }
 undo_grub_changes() {
     trap cleanup EXIT   # once is enough
+    # First the files, so that the menu is made without them.
+    rm -f "${KERNEL_PATH}" "${INITRD_PATH}" 2>/dev/null || true
     restore_grub_files "$GRUB_BACKUP" || \
         echo -e "${YELLOW}Warning: could not restore every GRUB file from ${GRUB_BACKUP}.${NC}"
     if command -v update-grub >/dev/null 2>&1; then
@@ -1572,7 +1694,6 @@ undo_grub_changes() {
         mk="$(command -v grub2-mkconfig || command -v grub-mkconfig)"
         for c in $(mkconfig_targets); do "$mk" -o "$c" >/dev/null 2>&1 || true; done
     fi
-    rm -f "${KERNEL_PATH}" "${INITRD_PATH}" 2>/dev/null || true
 }
 
 # Ctrl+C from the first GRUB change on must leave a normally-booting system:
@@ -1629,7 +1750,7 @@ EOF
     # the top level. If GRUB builds a submenu (default on many distros), named
     # entries get nested and "GRUB_DEFAULT=title" silently fails — the box
     # boots the OLD kernel and the reinstall never starts. The canonical fix is
-    # GRUB_DEFAULT=saved + grub-set-default, which resolves the title against
+    # GRUB_DEFAULT=saved + grub-reboot, which resolves the title against
     # grubenv and works regardless of nesting. Also force top-level for safety.
     sed -i '/^GRUB_DEFAULT=/d' /etc/default/grub
     echo "GRUB_DEFAULT=saved" >> /etc/default/grub
@@ -1662,16 +1783,16 @@ EOF
         exit 1
     fi
 
-    # Now point the saved default at our entry by exact title. grub-set-default
-    # writes grubenv, which GRUB_DEFAULT=saved reads at boot. Try persistent
-    # set first, then grub-reboot as a one-shot guarantee for the next boot.
-    if command -v grub-set-default >/dev/null 2>&1; then
-        grub-set-default "${GRUB_TITLE}" 2>/dev/null || true
-        grub-reboot "${GRUB_TITLE}" 2>/dev/null || true
-    elif command -v grub2-set-default >/dev/null 2>&1; then
-        grub2-set-default "${GRUB_TITLE}" 2>/dev/null || true
-        grub2-reboot "${GRUB_TITLE}" 2>/dev/null || true
-    fi
+    # Boot our entry once, by exact title (grub-reboot writes next_entry to
+    # grubenv, which GRUB_DEFAULT=saved reads and clears at boot). If the
+    # installer stops before it erases the disk, a reset from the provider's
+    # panel then starts the present system again; until 2.3.4 the entry was
+    # also the saved default, and every reset went back into the installer.
+    for c in grub grub2; do
+        command -v "$c-reboot" >/dev/null 2>&1 || continue
+        "$c-reboot" "${GRUB_TITLE}" 2>/dev/null || "$c-set-default" "${GRUB_TITLE}" 2>/dev/null || true
+        break
+    done
 fi
 
 # ==============================================================================
@@ -1718,6 +1839,5 @@ if [ "$OS_TYPE" = "debian" ]; then
     trap cleanup EXIT   # committed: the installer entry stays
     reboot -f
 else
-    trap - EXIT INT TERM HUP PIPE   # no cleanup after the root fs goes read-only
     ubuntu_write_and_reboot
 fi

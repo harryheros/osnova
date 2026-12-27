@@ -43,6 +43,16 @@ yes_ is_ipv6 fe80::1
 no_  is_ipv6 192.0.2.1
 no_  is_ipv6 2001:db8:::1
 no_  is_ipv6 1::2::3
+# One bad DNS address and netplan drops the whole file: no network at all.
+for a in :: ::1 1:: 1:2:3:4:5:6:7:: ::1:2:3:4:5:6:7 1:2:3:4:5:6:7:8 1:2:3::7:8 2001:DB8::A; do yes_ is_ipv6 "$a"; done
+for a in '' : ::: 1:2 12345::1 :1:2:3:4:5:6:7 1:2:3:4:5:6:7: 1:2:3:4:5:6:7:8:: 1:2:3:4::5:6:7:8 1:2:3:4:5:6:7:12345 1:2:3:4:5:6:7:8:9 g::1 fe80::1%eth0; do
+    no_ is_ipv6 "$a"
+done
+yes_ is_ipv4 0.0.0.0
+no_  is_ipv4 08.8.8.8
+no_  is_ipv4 1.1.1.01
+# The options end with -v, which prints the version and stops.
+eq "$(bash "$SCRIPT" --dns ' , ' -v | grep -c 'cannot be empty')" 1 "an empty DNS list is refused"
 
 # --- Address arithmetic -------------------------------------------------------
 eq "$(prefix_to_mask 24)" 255.255.255.0 "prefix_to_mask 24"
@@ -72,16 +82,54 @@ eq "$(route_field 'default dev eth0 scope link' via)" "" "route_field without vi
 eq "$(part_dev /dev/sda 1)" /dev/sda1 "part_dev sda"
 eq "$(part_dev /dev/nvme0n1 1)" /dev/nvme0n1p1 "part_dev nvme"
 
-# --- Fallback disk detection --------------------------------------------------
-# Same choice as v2.2's `ls | grep`: first non-removable sd/vd/xvd/nvme/hd disk
-# in name order; loop and removable devices are skipped.
-SB="$TMP/sys_block"
-for d in loop0:0 nvme0n1:0 sda:1 vda:0; do
-    mkdir -p "$SB/${d%:*}"; echo "${d#*:}" > "$SB/${d%:*}/removable"
+# --- The target disk ----------------------------------------------------------
+# A disk that cannot be traced is never guessed, with or without --force:
+# until 2.3.4 the first disk in name order was taken, and --force skipped the
+# question that showed it.
+no_ grep -q 'detect_disk_fallback' "$SCRIPT"
+sed -n '/^# --- Disk Detection ---/,/^# --- Network Detection ---/p' "$SCRIPT" > "$TMP/select.sh"
+yes_ grep -q 'detect_root_disk' "$TMP/select.sh"
+for force in 0 1; do
+    OUT="$(TARGET_DISK='' FORCE_MODE=$force RED='' YELLOW='' NC='' bash -c '
+        detect_root_disk() { return 1; }
+        lsblk() { printf "sda 1G disk DATA\nvda 2G disk\n"; }
+        source "$1"; echo "GOES ON with $REAL_DISK"' _ "$TMP/select.sh" 2>&1)"
+    eq "$?" 1 "an unknown system disk stops OsNova (force=$force)"
+    case "$OUT" in *"GOES ON"*) fail "went on without knowing the disk" ;; *"--disk /dev/XXX"*) ok ;; *) fail "no --disk hint" ;; esac
 done
-eq "$(OSNOVA_SYS_BLOCK="$SB" detect_disk_fallback)" /dev/nvme0n1 "detect_disk_fallback"
-echo 1 > "$SB/nvme0n1/removable"
-eq "$(OSNOVA_SYS_BLOCK="$SB" detect_disk_fallback)" /dev/vda "detect_disk_fallback skips removable"
+
+# The Debian installer finds the disk by its content: its kernel may name the
+# disks in another order, and it erases what it is given.
+FS="$TMP/find_sys"; FD="$TMP/find_dev"; mkdir -p "$FS" "$FD"
+mkdisk() {   # NAME SIZE CONTENT
+    mkdir -p "$FS/$1"; echo "$2" > "$FS/$1/size"
+    { printf '%s' "$3"; head -c 20000 /dev/zero; } > "$FD/$1"
+}
+mkdisk sda 100 system; mkdisk sdb 100 data; mkdisk loop0 100 system; mkdisk sdc 0 system
+find_disk() { OSNOVA_SYS_BLOCK="$FS" OSNOVA_DEV="$FD" sh "$TMP/find.sh"; }
+write_find_target_disk "$TMP/find.sh" "$(disk_fingerprint "$FD/sda")" sda
+eq "$(find_disk)" "$FD/sda" "same names"
+mkdisk sda 100 data; mkdisk sdb 100 system
+eq "$(find_disk)" "$FD/sdb" "names swapped: the content decides"
+mkdisk sda 100 system
+eq "$(find_disk)" "$FD/sda" "two alike (cloned RAID members): the one with the same name"
+mkdisk sda 100 data; mkdisk sdb 100 other
+eq "$(find_disk; echo $?)" 1 "no match among several disks: none is erased"
+rm -rf "$FS/sdb"
+eq "$(find_disk)" "$FD/sda" "a single disk is taken as it is"
+PRESEED="$(sed -n '/^install_debian() {/,/^}/p' "$SCRIPT")"
+no_ grep -qE 'partman-auto/disk string|bootdev string' <<<"$PRESEED"   # no disk by name
+case "$PRESEED" in *'if ! disk="\$(sh /find-target-disk.sh)"; then'*reboot*'fi;'*'debconf-set partman-auto/disk'*'debconf-set grub-installer/bootdev'*) ok ;;
+    *) fail "the installer does not look for the disk" ;; esac
+case "$PRESEED" in *'!= "$REAL_DISK" ]; then'*) ok ;; *) fail "the search is not tried before the reboot" ;; esac
+# Every DNS server reaches the installed Debian, not only the installer's first.
+sed -n '/^if \[ ! -L \/etc\/resolv.conf \]; then$/,/^fi$/p' <<<"$PRESEED" > "$TMP/resolv.part"
+{ echo "cat <<PART"; sed "s#/etc/resolv.conf#$TMP/resolv.conf#g" "$TMP/resolv.part"; echo PART; } > "$TMP/resolv.gen"
+printf 'search localdomain\nnameserver 192.0.2.53\n' > "$TMP/resolv.conf"
+DNS_SERVERS="192.0.2.53 2001:db8::53" bash "$TMP/resolv.gen" | sh
+eq "$(tr '\n' '|' < "$TMP/resolv.conf")" "search localdomain|nameserver 192.0.2.53|nameserver 2001:db8::53|" "all DNS servers in resolv.conf"
+yes_ grep -q 'force-efi-extra-removable boolean true' <<<"$PRESEED"
+yes_ grep -q 'BOOTIF=01-${NIC_MAC//:/-}' <<<"$PRESEED"
 
 # --- Writing the image --------------------------------------------------------
 # write_image uses direct I/O, and falls back to a buffered write when the
@@ -112,6 +160,34 @@ body="$(sed -n '/^ubuntu_write_and_reboot() {/,/^}/p' "$SCRIPT")"
 case "$body" in *'write_image "${WRITE_SRC}" "${WRITE_FMT}" "${REAL_DISK}"'*) ok ;;
     *) fail "ubuntu_write_and_reboot does not write through write_image" ;; esac
 case "$body" in *"qemu-img convert"*) fail "ubuntu_write_and_reboot calls qemu-img directly" ;; *) ok ;; esac
+
+# A dropped SSH connection (HUP) or Ctrl+C during the write must not stop it:
+# until 2.3.4 it did, and left a disk with neither system on it. The function
+# runs here with a slow fake qemu-img and a terminal that is already gone.
+{
+    echo "set -e; RED='' GREEN='' CYAN='' YELLOW='' BOLD='' NC=''"
+    echo "WRITE_SRC='$TMP/img.qcow2' WRITE_FMT=qcow2 REAL_DISK=/dev/fake"
+    sed -n '/^write_image() {/,/^}/p' "$SCRIPT"
+    sed -e "s#/proc/sysrq-trigger#$TMP/sysrq#g" -e "s#/proc/sys/kernel/sysrq#$TMP/sysrq_on#g" <<<"$body"
+    echo "sleep() { :; }; sync() { :; }; mount() { :; }; blockdev() { :; }; sgdisk() { :; }"
+    echo "reboot() { echo reboot >> '$TMP/write.log'; }; systemctl() { :; }; python3() { :; }"
+    echo "trap 'echo cleanup >> $TMP/write.log' EXIT; trap 'exit 130' INT TERM HUP PIPE"
+    echo "ubuntu_write_and_reboot"
+} > "$TMP/write.sh"
+WB="$TMP/writebin"; mkdir -p "$WB"
+printf '#!/bin/sh\necho start >> "%s"\nsleep 2\n[ "${QEMU_FAIL:-0}" = 1 ] && exit 1\necho written >> "%s"\n' "$TMP/write.log" "$TMP/write.log" > "$WB/qemu-img"
+chmod +x "$WB/qemu-img"
+: > "$TMP/write.log"; : > "$TMP/sysrq"
+set -m
+PATH="$WB:$PATH" bash "$TMP/write.sh" > /dev/full 2>&1 & WP=$!
+set +m
+sleep 1; kill -HUP -- "-$WP"; kill -INT -- "-$WP"; kill -TERM -- "-$WP"; wait "$WP"
+eq "$(tr '\n' ' ' < "$TMP/write.log")" "start written reboot " "the write survives a dropped connection and Ctrl+C"
+: > "$TMP/write.log"
+OUT="$(QEMU_FAIL=1 PATH="$WB:$PATH" bash "$TMP/write.sh" 2>&1)"
+eq "$?" 1 "a failed write is an error"
+no_ grep -q reboot "$TMP/write.log"
+case "$OUT" in *"Do not reboot"*) ok ;; *) fail "a failed write does not say what to do" ;; esac
 
 # --- Package manager state ----------------------------------------------------
 # A freshly bought VPS whose grub-pc was left half-configured: the template
@@ -302,14 +378,63 @@ eq "$?$SWAP_TURNED_OFF$(head -n1 "$STAGE_LOG")" "01swapoff -a" "swap turned off 
 UBU="$(sed -n '/^install_ubuntu() {/,/^}/p' "$SCRIPT")"
 case "$UBU" in *'stage_image_in_memory "${WRITE_SRC}" "${WRITE_FMT}" "${IMAGE_RAM_DIR}"'*) ok ;;
     *) fail "install_ubuntu does not stage the image in memory" ;; esac
+case "$UBU" in *'could not fetch the image'*'exit 1'*'actual='*) ok ;; *) fail "an image without a checksum is accepted" ;; esac
+no_ grep -q -- '--show-progress' "$SCRIPT"   # unknown to CentOS 7's wget
 # shellcheck disable=SC2016  # literal text of the script
 case "$UBU" in *'WRITE_SRC="${STAGED_IMAGE}"; WRITE_FMT="qcow2"'*) ok ;; *) fail "the write does not read the staged image" ;; esac
-yes_ test "$(grep -n 'qemu-nbd --disconnect /dev/nbd0$' <<<"$UBU" | cut -d: -f1)" -lt "$(grep -n 'stage_image_in_memory' <<<"$UBU" | cut -d: -f1)"
-yes_ test "$(grep -n 'QCOW2_MB="$(image_data_mb' <<<"$UBU" | cut -d: -f1)" -lt "$(grep -n 'rm -f "${IMG_PATH}"$' <<<"$UBU" | head -n1 | cut -d: -f1)"
+yes_ test "$(grep -n 'release_nbd "$NBD_DEV" "$IMG_PATH"' <<<"$UBU" | cut -d: -f1)" -lt "$(grep -n 'stage_image_in_memory' <<<"$UBU" | cut -d: -f1)"
+yes_ test "$(grep -n 'QCOW2_MB="$(image_data_mb' <<<"$UBU" | cut -d: -f1)" -lt "$(grep -n 'rm -f "${IMG_PATH}"$' <<<"$UBU" | cut -d: -f1)"
 # Checked before the confirmation too, from the image's size on the server.
 yes_ test "$(grep -n 'image_fits_in_memory "$IMG_MB"' "$SCRIPT" | cut -d: -f1)" -lt "$(grep -n '^# CONFIRMATION PROMPT' "$SCRIPT" | cut -d: -f1)"
-CLEANUP="$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT")"
-case "$CLEANUP" in *'umount "$IMAGE_RAM_DIR"'*'swapon -a'*) ok ;; *) fail "cleanup leaves the tmpfs or swap" ;; esac
+
+# --- Only its own things are cleaned up ---------------------------------------
+# Until 2.3.4 cleanup worked on fixed names whenever OsNova ended: cancelling
+# at the confirmation removed another run's files and disconnected /dev/nbd0
+# from whatever used it.
+CLEANBIN="$TMP/cleanbin"; mkdir -p "$CLEANBIN"
+for c in umount swapon losetup qemu-nbd; do
+    printf '#!/bin/sh\necho "%s $*" >> "$CLEAN_LOG"\n' "$c" > "$CLEANBIN/$c"; chmod +x "$CLEANBIN/$c"
+done
+export CLEAN_LOG="$TMP/clean.log"
+sed -n '/^LOOP_DEVS=""$/,/^}/p' "$SCRIPT" > "$TMP/cleanup.sh"
+clean() {   # WORKDIR NBD_DEV LOOP_DEVS SWAP
+    : > "$CLEAN_LOG"
+    PATH="$CLEANBIN:$PATH" bash -c 'source "$1"; WORKDIR=$2 NBD_DEV=$3 LOOP_DEVS=$4 SWAP_TURNED_OFF=$5; cleanup' _ "$TMP/cleanup.sh" "$@"
+}
+clean "" "" "" 0
+eq "$(cat "$CLEAN_LOG")" "" "cancelled before anything was made: nothing touched"
+mkdir -p "$TMP/work/root"; : > "$TMP/work/file"
+clean "$TMP/work" "" "" 0
+eq "$(cat "$CLEAN_LOG")" "umount $TMP/work/root
+umount $TMP/work/ram
+umount $TMP/work/efi" "no NBD of its own: none disconnected"
+no_ test -e "$TMP/work"
+mkdir -p "$TMP/work"
+clean "$TMP/work" /dev/nbd3 "/dev/loop7 /dev/loop8" 1
+eq "$(grep -v ^umount "$CLEAN_LOG" | tr '\n' '|')" "swapon -a|qemu-nbd --disconnect /dev/nbd3|losetup -d /dev/loop7|losetup -d /dev/loop8|" "its own NBD, loops and swap are released"
+CODE="$(grep -v '^ *#' "$SCRIPT")"
+no_ grep -qE '/dev/nbd0|/var/tmp/(osnova"|ubuntu-cloud)|/tmp/(img_root|efi_fix|osnova_image)' <<<"$CODE"   # no fixed names left
+
+# An NBD device in use is left alone; the next free one is taken.
+NS="$TMP/nbd_sys"
+for n in nbd0 nbd1 nbd2 sda; do mkdir -p "$NS/$n"; echo 0 > "$NS/$n/size"; done
+echo 605 > "$NS/nbd0/pid"; echo 2048 > "$NS/nbd1/size"
+# shellcheck disable=SC2317,SC2329  # _is_blk is called by the helper under test
+pick_nbd() { ( _is_blk() { true; }; OSNOVA_SYS_BLOCK="$NS" free_nbd_device ); }
+eq "$(pick_nbd)" /dev/nbd2 "free_nbd_device"
+echo 606 > "$NS/nbd2/pid"
+eq "$(pick_nbd; echo $?)" 1 "every NBD device in use"
+
+# One OsNova at a time; a killed one leaves no lock behind.
+if command -v flock >/dev/null 2>&1; then
+    export OSNOVA_LOCK="$TMP/lock"
+    ( take_lock && echo got > "$TMP/lock_first" && exec sleep 30 ) & LP=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$TMP/lock_first" ] && break; sleep 0.2; done
+    ( take_lock ); eq "$?" 1 "a second OsNova is refused"
+    kill -9 "$LP"; wait "$LP" 2>/dev/null
+    ( take_lock ); eq "$?" 0 "the lock is gone with its process"
+    unset OSNOVA_LOCK
+fi
 
 # --- Ctrl+C stops the script --------------------------------------------------
 # An INT trap only runs its command; 2.3.3 trapped INT with cleanup alone, so
@@ -355,8 +480,19 @@ yes_ test "$(line 'backup_grub_files "$GRUB_BACKUP"')" -lt "$(line 'cat > /etc/g
 yes_ test "$(line 'backup_grub_files "$GRUB_BACKUP"')" -lt "$(line "sed -i '/^GRUB_DEFAULT=/d'")"
 yes_ test "$(line "trap 'undo_grub_changes; cleanup' EXIT")" -lt "$(line 'cat > /etc/grub.d/40_custom')"
 case "$GRUBSEC" in *'did not make it'*undo_grub_changes*'exit 1'*) ok ;; *) fail "failed entry check does not undo" ;; esac
+# The installer's files must not look like a kernel of the present system to
+# grub-mkconfig (it takes /boot/vmlinuz-* and kernel-*), and must be gone
+# before the menu is made again: until 2.3.4 an abort left a menu whose first
+# entry started the removed installer kernel.
+eq "$(grep -cE 'KERNEL_PATH="/boot/osnova-debian|INITRD_PATH="/boot/osnova-debian' "$SCRIPT")" 2 "names of the installer files"
+no_ grep -qE '(>|PATH=|" )"?/boot/(vmlinuz|kernel|initrd)' <<<"$CODE"
+UNDO="$(sed -n '/^undo_grub_changes() {/,/^}/p' "$SCRIPT")"
+yes_ test "$(grep -n 'rm -f "${KERNEL_PATH}" "${INITRD_PATH}"' <<<"$UNDO" | cut -d: -f1)" -lt "$(grep -n -m1 'update-grub >/dev/null' <<<"$UNDO" | cut -d: -f1)"
 case "$(sed -n '/^revert_debian_grub() {/,/^}/p' "$SCRIPT")" in *undo_grub_changes*) ok ;; *) fail "revert does not undo" ;; esac
 yes_ test "$(grep -n '^revert_debian_grub() {' "$SCRIPT" | cut -d: -f1)" -lt "$(grep -n 'trap revert_debian_grub INT TERM' "$SCRIPT" | cut -d: -f1)"
+# The entry boots once: a reset before the disk is erased starts the present
+# system again.
+case "$GRUBSEC" in *'"$c-reboot" "${GRUB_TITLE}" 2>/dev/null || "$c-set-default"'*) ok ;; *) fail "the installer entry is the lasting default" ;; esac
 eq "$(grep -B1 -m1 '^    reboot -f$' "$SCRIPT" | head -n1 | xargs)" "trap cleanup EXIT # committed: the installer entry stays" "EXIT trap reset before the reboot"
 
 # --- Version and changelog ----------------------------------------------------

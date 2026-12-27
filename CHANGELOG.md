@@ -2,6 +2,53 @@
 
 Releases, newest first.
 
+## 2.3.5 (2026-12-26)
+
+- **Ubuntu: a dropped SSH connection no longer interrupts the write.** While
+  the image was being written over the disk, a lost connection or Ctrl+C
+  stopped it half-way and left a disk with neither system on it. Once
+  started, the write now runs to its end and reboots by itself. A write that
+  fails says so and does not reboot.
+- **The system disk is never guessed.** When the running root filesystem
+  could not be traced to a disk, the first disk in name order was taken, and
+  `--force` skipped the question that showed it. OsNova now stops, lists the
+  disks and asks for `--disk`.
+- **Debian: the installer finds the disk by its content.** Its kernel may name
+  the disks in another order than the running system, and it was told which
+  one to erase by name. It now looks for the partition table OsNova saw. If
+  no disk matches, it erases nothing and reboots into the present system.
+- **Debian: several network cards.** The installer put the address on the
+  first card with a link and, when that was another one, stopped without a
+  network. It now uses the card the address belongs to.
+- **Debian: a cancelled installation leaves a server that boots.** Ctrl+C in
+  the countdown put the GRUB settings back but left a menu whose first entry
+  was the removed installer kernel, so the next reboot stopped in GRUB. The
+  installer's files are now named so that GRUB does not take them for a
+  kernel of the present system, and are removed before the menu is rebuilt.
+- **Debian: the installer entry boots once.** It was also the saved GRUB
+  default, so a server whose installer had stopped before erasing anything
+  went back into it at every reset. A reset now starts the present system.
+- **Debian on UEFI: the removable-media boot path is installed too**, as the
+  Ubuntu path already did, for firmware that keeps no boot entries.
+- **OsNova cleans up only what it made.** Cancelling, even at the
+  confirmation, disconnected `/dev/nbd0` from whatever used it and removed
+  another run's files. Working files now go to a private folder for each run,
+  a free NBD device is used (or loop devices when there is none), and a
+  second OsNova on the same system is refused.
+- **Addresses are checked in full.** `--dns` accepted some invalid addresses
+  (`1:2`, `12345::1`, `08.8.8.8`, an empty list), any of which leaves the new
+  system without a network or without DNS, and refused some valid ones
+  (`1:2:3:4:5:6:7::`).
+- **Debian: every DNS server is used.** The installed system had only the
+  first of `--dns` (or of the defaults) in `/etc/resolv.conf`.
+- **Ubuntu: no checksum, no install.** When Ubuntu's `SHA256SUMS` could not be
+  fetched, only the file's structure was checked. OsNova now stops.
+- Point-to-point addresses (shown without a prefix length) are understood; a
+  missing terminal type no longer ends the script; the image download works
+  with the old wget of CentOS 7; `--disk` takes `/dev/disk/by-id/` paths; the
+  installer files, which hold the root password, are readable by root only.
+- 182 offline checks.
+
 ## 2.3.4 (2026-12-01)
 
 - **Ubuntu: the image is held in memory while it is written.** The cloud
