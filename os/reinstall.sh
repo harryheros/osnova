@@ -538,45 +538,39 @@ SI=$'\006'   # the field and the chosen line
 SO=$'\020'   # done
 SL=$'\017'   # a bar: lines beginning with it are drawn with # and . as strokes
 UI_STYLES="$S0$SK$SH$SR$SG$SI$SO$SL"
-UE_PAGE="" UE_LOGO="" UE_NOVA="" UE_EDGE="" UE_BODY="" UE_KEY="" UE_HEAD="" UE_TITLE="" UE_ACCENT="" UE_OK="" UE_RED="" UE_PICK=""
+UE_PAGE="" UE_BAND="" UE_EDGE="" UE_BODY="" UE_KEY="" UE_HEAD="" UE_TITLE="" UE_ACCENT="" UE_OK="" UE_RED="" UE_PICK=""
 UE_TILE="" UE_RIM="" UE_WALL="" UE_LIT="" UE_SHADE="" UE_DARK="" UE_TOP="" UE_FOOT=""   # the window's edges, where there are 256 colours
 UE_DEEP=""   # asks the terminal for a deeper blue
 UE_BAR="▄"   # what bars are made of
 
-# A grey window on blue, with grey text and clear colours for what matters:
-# green for done, bright blue for what is yours to use, and red for what is
-# lost or must not be missed. Without 256 colours, the 16 every terminal has.
-# With them, page and tiles are coloured twice: from the 256, and then exactly,
-# in the notation (48:2::R:G:B) that terminals without exact colours pass over.
-# The exact blue differs from row to row, lighter towards the lower end.
-SB=$'\021'   # stands for the exact blue of a row
-UI_SKY=(0 60 156 48 120 204)   # the first row, the last row
+# The colours of GateNova's installer: a grey window, set a little lower than
+# the lighter ring around it, on plain blue; bright blue for what is yours to
+# use and what goes on, green for what is done, and red for what is lost or
+# must not be missed. Without 256 colours, the 16 every terminal has. With
+# them, page and ring are coloured twice: from the 256, and then exactly, in
+# the notation (48:2::R:G:B) that terminals without exact colours pass over.
 ui_colours() {
-    local page=$'\e[0;48;5;25' win=$'\e[0;48;5;252' tile=$'\e[0;48;5;253' between=$'m\e[48:2::223:223:223m'
+    local page=$'\e[0;48;5;25' win=$'\e[0;48;5;252' tile=$'\e[0;48;5;253'
+    local blue=$'m\e[48:2::0:71:162m' light=$'m\e[48:2::223:223:223m'
     UE_TILE="" UE_DEEP="" UE_BAR="▄"
     case "${TERM:-}" in
         *256color*)
-            UE_PAGE="$page;38;5;231m$SB" UE_LOGO="$page;1;38;5;231m$SB" UE_NOVA="$page;1;38;5;81m$SB" UE_EDGE="$win;38;5;245m"
-            UE_BODY="$win;38;5;237m" UE_KEY="$win;38;5;239m" UE_HEAD="$win;1;38;5;236m"
-            UE_ACCENT="$win;38;5;26m" UE_OK="$win;1;38;5;28m" UE_RED="$win;1;38;5;160m"
-            UE_PICK=$'\e[0;1;38;5;231;48;5;27m'
-            UE_TILE="$tile;38;5;237$between" UE_TITLE="$tile;1;38;5;27$between" UE_RIM="$tile;38;5;231$between" UE_WALL="$tile;38;5;243$between"
-            UE_LIT="$win;38;5;231m" UE_SHADE="$win;38;5;243m" UE_DARK="$win;38;5;235m"
-            UE_TOP="$page;38;5;231m$SB" UE_FOOT="$page;38;5;235m$SB"
+            UE_PAGE="$page;38;5;231$blue" UE_EDGE="$win;38;5;249m"
+            UE_BODY="$win;38;5;235m" UE_KEY="$win;38;5;239m" UE_HEAD="$win;1;38;5;235m"
+            UE_ACCENT="$win;38;5;27m" UE_OK="$win;1;38;5;28m" UE_RED="$win;1;38;5;160m"
+            # A little darker than the accent, for white text to stand out on
+            UE_PICK=$'\e[0;1;38;5;231;48;5;26m\e[48:2::0:79:200m' UE_BAND=$'\e[0;1;38;5;231;48;5;27m'
+            UE_TILE="$tile;38;5;235$light" UE_TITLE="$tile;1;38;5;27$light" UE_RIM="$tile;38;5;231$light" UE_WALL="$tile;38;5;243$light" UE_DARK="$tile;38;5;235$light"
+            UE_LIT="$win;38;5;231m" UE_SHADE="$win;38;5;243m"
+            UE_TOP="$page;38;5;231$blue" UE_FOOT="$page;38;5;235$blue"
             UE_BAR="▃"   # not in the font of a provider's console
-            # The page's blue where only the 256 can be changed, not exceeded
+            # For terminals where only the 256 can be changed, not exceeded
             UE_DEEP=$'\e]4;25;rgb:00/47/a2\a' ;;
         *)
-            UE_PAGE=$'\e[0;37;44m' UE_LOGO=$'\e[0;1;97;44m' UE_NOVA=$'\e[0;1;96;44m' UE_EDGE=$'\e[0;90;47m'
+            UE_PAGE=$'\e[0;37;44m' UE_EDGE=$'\e[0;90;47m'
             UE_BODY=$'\e[0;30;47m' UE_KEY=$'\e[0;30;47m' UE_HEAD=$'\e[0;1;30;47m' UE_TITLE=$'\e[0;1;30;47m' UE_ACCENT=$'\e[0;34;47m' UE_OK=$'\e[0;32;47m' UE_RED=$'\e[0;31;47m'
-            UE_PICK=$'\e[0;97;44m' ;;
+            UE_PICK=$'\e[0;97;44m' UE_BAND=$'\e[0;30;47m' ;;
     esac
-}
-ui_sky() {   # ROW TEXT -> REPLY with the exact blue of that row
-    local i=$1 n=$((UI_ROWS - 1)) blue
-    printf -v blue '\e[48:2::%d:%d:%dm' $((UI_SKY[0] + (UI_SKY[3] - UI_SKY[0]) * i / n)) \
-        $((UI_SKY[1] + (UI_SKY[4] - UI_SKY[1]) * i / n)) $((UI_SKY[2] + (UI_SKY[5] - UI_SKY[2]) * i / n))
-    REPLY="${2//$SB/"$blue"}"
 }
 
 ui_rep() {   # CHARACTER COUNT -> REPLY
@@ -613,10 +607,11 @@ ui_new()  { UI_BODY=(); }
 ui_line() { UI_BODY+=("$1"); }
 ui_rule() { UI_BODY+=(""); }
 ui_text() {   # TEXT [STYLE]: wrapped to the window
-    local word line="" w
+    local word line="" plain w
     ui_width; w=$((REPLY - 2))
     for word in $1; do
-        if [ -n "$line" ] && [ $((${#line} + 1 + ${#word})) -gt "$w" ]; then
+        plain="${line//[$UI_STYLES]/}${word//[$UI_STYLES]/}"
+        if [ -n "$line" ] && [ $((${#plain} + 1)) -gt "$w" ]; then
             UI_BODY+=("${2:-}$line"); line="$word"
         else
             line="${line:+$line }$word"
@@ -665,9 +660,10 @@ ui_draw() {   # PART TITLE FOOTER: header, window with UI_BODY, footer
         all=$((w + 4)) room=$((UI_ROWS - 5))
     fi
     b=("" "${UI_BODY[@]}" "")
-    if [ "${#b[@]}" -gt "$room" ]; then   # a low screen: without blank lines, then the end of it
-        b=(); for l in "${UI_BODY[@]}"; do [ -z "$l" ] || b+=("$l"); done
-        n=$((${#b[@]} - room)); [ "$n" -le 0 ] || b=("${b[@]:n}")
+    n=$((${#b[@]} - room))
+    if [ "$n" -gt 0 ]; then   # a low screen: fewer blank lines, the upper ones first, then the end of it
+        b=(); for l in "" "${UI_BODY[@]}" ""; do if [ -z "$l" ] && [ "$n" -gt 0 ]; then n=$((n - 1)); else b+=("$l"); fi; done
+        [ "$n" -le 0 ] || b=("${b[@]:n}")
     fi
     n=$((${#b[@]} + 2))   # rows of the window
     if [ -n "$UE_TILE" ]; then
@@ -675,11 +671,11 @@ ui_draw() {   # PART TITLE FOOTER: header, window with UI_BODY, footer
         n=$((n + 2)); [ "$n" -gt $((UI_ROWS - 4)) ] || { high=1; n=$((n + 2)); }
     fi
     left=$(((UI_COLS - all) / 2)); right=$((UI_COLS - left - all)) in=$((w + 2 * ${#gap}))
-    top=$((1 + (UI_ROWS - 2 - n) / 2)); [ "$top" -ge 1 ] || top=1
+    top=$((1 + (UI_ROWS - 1 - n) / 2)); [ "$top" -ge 1 ] || top=1
 
     n=$((UI_COLS - ${#VERSION} - ${#part} - 14))
     if [ "$n" -lt 1 ]; then part=""; n=$((UI_COLS - ${#VERSION} - 14)); fi
-    printf -v 'rows[0]' '%s  ◆ %sOs%sNova%s  %s%*s%s  ' "$UE_NOVA" "$UE_LOGO" "$UE_NOVA" "$UE_PAGE" "$VERSION" "$n" '' "$part"
+    printf -v 'rows[0]' '%s  ◆ OsNova  %s%*s%s  ' "$UE_BAND" "$VERSION" "$n" '' "$part"
     [ "${#footer}" -le $((UI_COLS - 4)) ] || footer="${footer##*    }"
     ui_fit "  $footer" "$UI_COLS"; rows[UI_ROWS - 1]="$UE_PAGE$REPLY"
 
@@ -688,16 +684,16 @@ ui_draw() {   # PART TITLE FOOTER: header, window with UI_BODY, footer
     printf -v edge '%s%*s' "$UE_PAGE" "$right" ''
     r=$top
     if [ -n "$UE_TILE" ]; then
-        # Level ground with a ring of tiles laid near its edge, like around a
-        # pool. The ground is one grey inside and out; the tiles are lighter
-        # and stand out. Every edge is lit from the upper left.
+        # The text lies a little lower than what is around it: a ring of tiles,
+        # like around a pool, and a strip outside. Every edge is lit from the
+        # upper left.
         if [ "$left" -gt 0 ]; then
             printf -v pad '%s%*s%s▕' "$UE_PAGE" $((left - 1)) '' "$UE_TOP"
             printf -v edge '%s▏%s%*s' "$UE_FOOT" "$UE_PAGE" $((right - 1)) ''
         fi
-        ui_rep '▔' "$all"; rows[r]="$pad$UE_LIT$REPLY$edge"
+        ui_rep '▔' "$all"; rows[r]="$pad$UE_RIM$REPLY$edge"
         ui_rep '▁' "$all"; last="$pad$UE_DARK$REPLY$edge"
-        pad="$pad$UE_LIT$ground▕" edge="$UE_SHADE▏$ground$edge" n=$((in + 4))
+        pad="$pad$UE_RIM$ground▕" edge="$UE_WALL▏$ground$edge" n=$((in + 4))
         if [ "$high" = 1 ]; then
             ui_rep '▔' "$n"; rows[r + 1]="$pad$UE_RIM$REPLY$edge"
             ui_fit "" "$n"; rows[r + 3]="$pad$UE_TILE$REPLY$edge"
@@ -737,7 +733,6 @@ ui_draw() {   # PART TITLE FOOTER: header, window with UI_BODY, footer
         r="${rows[i]:-$l}"
         [ "$r" != "${UI_SHOWN[i]:-}" ] || continue
         UI_SHOWN[i]="$r"
-        [ -z "$UE_TILE" ] || { ui_sky "$i" "$r"; r="$REPLY"; }
         out+=$'\e['"$((i + 1));1H$r"
     done
     [ -z "$out" ] || printf '%s\e[0m' "$out" >&3 2>/dev/null || true
@@ -789,7 +784,7 @@ ui_menu() {
             if [ "$i" = "$sel" ]; then
                 ui_fit "$n${MENU_VALUES[i]}" "$w"; UI_BODY+=("$SI$REPLY")
             else
-                printf -v n '%d %s%-*s%s  ' "$num" "$SH" "$kw" "${MENU_KEYS[i]}" "$S0"
+                printf -v n '%d %s%-*s%s  ' "$num" "$SG" "$kw" "${MENU_KEYS[i]}" "$S0"
                 UI_BODY+=("$n${MENU_VALUES[i]}")
             fi
         done
@@ -814,6 +809,7 @@ ui_menu() {
 # UI_BODY. REPLY is what was typed; Esc returns 1.
 ui_input() {
     local label="$4" text="$5" hidden="${6:-}" shown w
+    [ "${#UI_BODY[@]}" -eq 0 ] || ui_rule   # room above the field
     local -a head=("${UI_BODY[@]}")
     ui_flush_keys
     while :; do
@@ -881,7 +877,7 @@ ui_progress_body() {   # CURRENT PERCENT TICK SECONDS DETAIL
     printf -v t '%02d:%02d' $(($4 / 60)) $(($4 % 60))
     ui_bar $((sum * 100 / total)) "$t"
     ui_rule
-    ui_line "$SK${5:-}"
+    ui_line "$SG${5:-}"
     if [ "${#UI_LATER[@]}" -gt 0 ]; then
         ui_rule
         [ -z "$UI_LATER_HEAD" ] || ui_line "$SH$UI_LATER_HEAD"
@@ -1018,7 +1014,7 @@ ui_password_line() {
     if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
         ui_kv Password "$ROOT_PASS" "$SG"
     else
-        ui_kv Password "the one you chose"
+        ui_kv Password "Already set" "$SG"
     fi
 }
 ui_password_reminder() {   # a password they chose themselves needs none
@@ -1121,7 +1117,7 @@ ui_pick_dns() {
 ui_pick_password() {
     local first bad="" sel=1
     [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || sel=0
-    MENU_KEYS=(Random "Your own") MENU_VALUES=("20 characters, shown before it starts" "type it twice")
+    MENU_KEYS=(Random Custom) MENU_VALUES=("20 characters, shown before it starts" "type it twice")
     ui_new
     ui_menu "Settings" "Root password" "$UI_FOOT_MENU" "$sel" || return 0
     if [ "$REPLY" = 0 ]; then
@@ -1152,7 +1148,7 @@ ui_settings() {
         name_system
         disk="choose one"
         [ -z "$REAL_DISK" ] || disk="$REAL_DISK  $(lsblk -dno SIZE "$REAL_DISK" 2>/dev/null | xargs)"
-        pass="your own"
+        pass="already set"
         [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || pass="random, shown on the next screen"
         ui_new
         MENU_KEYS=(System Disk "SSH port" DNS Password --- Done)
@@ -1192,13 +1188,13 @@ ui_confirm() {   # 1: the settings are to be changed
         [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || { ui_rule; ui_text "Save this password. You need it to log in."; }
         if [ "${#NOTES[@]}" -gt 0 ]; then ui_rule; for p in "${NOTES[@]}"; do ui_text "$p"; done; fi
         ui_rule
-        ui_text "${hint:-Type yes to install, or s for settings.}"
+        ui_text "${hint:-Type ${SR}yes$S0 to install, or ${SR}set$S0 for settings.}"
         ui_input "Confirm" "Reinstall this server" "Enter: confirm    Ctrl+C: cancel" ">" "" || { hint=""; continue; }
         case "$REPLY" in
             yes)      return 0 ;;
-            s|S)      return 1 ;;
+            set)      return 1 ;;
             n|no|q)   say_not_touched; exit 0 ;;
-            *)        hint="Not started. Type yes to install, or s for settings." ;;
+            *)        hint="Not started. Type ${SR}yes$S0 to install, or ${SR}set$S0 for settings." ;;
         esac
     done
 }

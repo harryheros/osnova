@@ -531,11 +531,11 @@ ui_test() {   # ROWS COLS KEYS CODE: runs CODE, prints the screen's last state
 }
 # The rows on the screen at the end, one line each, box characters as ASCII.
 screen() {
-    LC_ALL=C sed $'s/\xe2\x94\x80/-/g; s/\xe2\x94\x82/!/g; s/\xe2\x96[\x83\x84]/#/g; s/\xe2\x97\x86/*/g; s/\xe2\x94[\x8c\x90\x94\x98]/+/g; s/\xe2\x96[\x81\x8f\x94\x95]/+/g' "$TMP/screen" | tr -d '\n' \
+    LC_ALL=C sed $'s/\xe2\x94\x80/-/g; s/\xe2\x94\x82/!/g; s/\xe2\x96[\x80\x83\x84\x88]/#/g; s/\xe2\x97\x86/*/g; s/\xe2\x94[\x8c\x90\x94\x98]/+/g; s/\xe2\x96[\x81\x8f\x94\x95]/+/g' "$TMP/screen" | tr -d '\n' \
         | sed $'s/\x1b\\[\\([0-9]*\\);1H/\\n\\1|/g' | sed $'s/\x1b\\[[?0-9;:]*[a-zA-Z]//g' \
         | awk -F'|' 'NF > 1 {row[$1] = substr($0, length($1) + 2); if ($1 + 0 > n) n = $1 + 0} END {for (i = 1; i <= n; i++) print row[i]}'
 }
-for size in "20 46" "24 80" "30 52" "50 200"; do for term in linux xterm-256color; do
+for size in "20 46" "24 80" "30 52" "40 46" "50 200"; do for term in linux xterm-256color; do
     # shellcheck disable=SC2086  # rows and columns
     TERM=$term ui_test $size '' 'ui_colours; ui_new; ui_kv Address "2001:0db8:aaaa:bbbb:cccc:dddd:eeee:ffff/64 via fe80::1"; ui_rule
         ui_text "A sentence that is a good deal longer than one line of the window on any of these screens, so that it has to be wrapped."
@@ -551,16 +551,21 @@ eq "$(screen | grep -c .)" 1 "only changed rows are sent again"
 keys() { ui_test 24 80 "$1" 'while [ "$(tail -c +1 /dev/null)" = "" ]; do ui_key; echo "$REPLY"; [ "$REPLY" != q ] || exit 0; done' | xargs; }
 eq "$(keys '\e[A\e[B\eOAa7\177\nq')" "up down up a 7 back enter q" "keys"
 
-# As before 2.4.0, "yes" is all it takes. "s" leads to the settings.
+# As before 2.4.0, "yes" is all it takes. "set" leads to the settings.
 ui_test 28 96 'yes\n' 'ui_confirm; echo "rc=$?"' > "$TMP/ui.out"
 eq "$(cat "$TMP/ui.out")" "rc=0" "one screen, one word"
 for t in 'Debian 13 (trixie)' 203.0.113.25/24 2222 '1.1.1.1 1.0.0.1' Secret123 'Save this password' 'Type yes to install'; do
     yes_ grep -qF "$t" <<<"$(screen)"
 done
+eq "$(screen | grep -A1 'Type yes to install' | tail -n1 | tr -d '! ')" "" "room between the sentence and the field"
+eq "$(screen | grep -A2 'Type yes to install' | tail -n1 | tr -d '! ')" ">yes_" "and then the field"
 eq "$(screen | grep -E 'vd[ab]  ' | tr -d '!' | xargs)" "vda 40G All data will be erased vdb 200G Will be kept" "disks on the confirmation"
 ui_test 20 46 'yes\n' 'ui_confirm'
 yes_ grep -qE 'vda +40G +will be erased ' <<<"$(screen)"   # whole on the narrowest screen, too
-eq "$(ui_test 28 96 's\n' 'ui_confirm; echo "rc=$?"')" "rc=1" "s: the settings"
+eq "$(screen | grep -B1 '> yes_' | head -n1 | tr -d '! ')" "" "room above the field there, too"
+eq "$(ui_test 28 96 'set\n' 'ui_confirm; echo "rc=$?"')" "rc=1" "set: the settings"
+eq "$(ui_test 28 96 's\nset\n' 'ui_confirm; echo "rc=$?"' | xargs)" "rc=1" "only the whole word"
+yes_ grep -q 'Not started' <<<"$(ui_test 28 96 's\n' 'ui_confirm'; screen)"
 eq "$(ui_test 28 96 'y\nYES\nyes\n' 'ui_confirm; echo "rc=$?"')" "rc=0" "anything but yes does not start"
 yes_ grep -q 'Not started' <<<"$(ui_test 28 96 'y\n' 'ui_confirm'; screen)"
 eq "$(ui_test 28 96 'no\n' 'say_not_touched() { echo untouched; }; ui_confirm; echo "went on"')" untouched "no: cancelled"
@@ -594,7 +599,7 @@ ui_test 28 96 '' 'PASSWORD_WAS_GENERATED=0; ui_ready now'
 no_  grep -qiE 'password|secret' <<<"$(screen)"   # their own needs no reminder
 
 # Colours: 256 where the terminal has them, else its own background.
-eq "$(TERM=xterm-256color; ui_colours; ui_sky 0 "$UE_PAGE"; printf '%q' "$REPLY")" "\$'\\E[0;48;5;25;38;5;231m\\E[48:2::${UI_SKY[0]}:${UI_SKY[1]}:${UI_SKY[2]}m'" "256 colours, and the exact one after it"
+eq "$(TERM=xterm-256color; ui_colours; printf '%q' "$UE_PAGE")" "\$'\\E[0;48;5;25;38;5;231m\\E[48:2::0:71:162m'" "256 colours, and the exact one after it"
 eq "$(TERM=linux; ui_colours; printf '%q' "$UE_BODY")" "\$'\\E[0;30;47m'" "a provider's console"
 eq "$(TERM=linux; ui_colours; echo "$UE_TILE$UE_DEEP")" "" "which has neither the frame's characters nor other blues"
 
@@ -606,7 +611,7 @@ ui_test 28 96 '' 'unset -f stty list_disks; exec 6<>"$TMP/tick"; PATH=/nonexiste
 eq "$(cat "$TMP/painter.err")" "" "no program is called for"
 yes_ grep -q 'Write Debian 13 to /dev/vda' <<<"$(screen)"
 # Nor may it write a file, as "<<<" does in Bash 5.0: the disk is not there.
-no_  grep -q '<<' <<<"$(declare -f ui_draw ui_sky ui_paint ui_fit ui_rep ui_bar ui_line ui_rule ui_new ui_progress_body ui_painter ui_write_done ui_password_reminder)"
+no_  grep -q '<<' <<<"$(declare -f ui_draw ui_paint ui_fit ui_rep ui_bar ui_line ui_rule ui_new ui_progress_body ui_painter ui_write_done ui_password_reminder)"
 eq "$(grep -ao ' 41%' "$TMP/screen" | head -n1)" " 41%" "progress read from qemu-img"
 
 # Text instead: without a terminal, with --force or --plain.
@@ -627,9 +632,21 @@ eq "$(end_with 'a\nAborted. The disk has NOT been erased.\n')" "Aborted. The dis
 no_ test -e "$TMP/uidir"
 TERM=xterm-256color ui_test 28 96 '' 'ui_colours; ui_new; ui_draw a b c'
 yes_ grep -qF $'\e]4;25;rgb:' "$TMP/screen"
-yes_ grep -qF "48:2::${UI_SKY[0]}:${UI_SKY[1]}:${UI_SKY[2]}m" "$TMP/screen"   # the first row
-yes_ grep -qF "48:2::${UI_SKY[3]}:${UI_SKY[4]}:${UI_SKY[5]}m" "$TMP/screen"   # and the last
-no_  grep -q $'[\001-\006\016-\021]' "$TMP/screen"
+eq "$(grep -ao '48:2::[0-9:]*m' "$TMP/screen" | sort -u | xargs)" "48:2::0:71:162m 48:2::223:223:223m" "the page is one blue, and all around the window is one grey"
+no_  grep -q $'[\001-\006\016-\020]' "$TMP/screen"
+# The name is on a bar of its own colour, from edge to edge.
+eq "$(TERM=xterm-256color; ui_colours; [ "$UE_BAND" != "$UE_PAGE" ] && echo differs)" differs "the bar stands out from the page"
+eq "$(screen | sed -n 1p | cut -c1-20 | xargs)" "* OsNova $VERSION" "the name on it"
+# What to type is in red, and one's own password is mentioned, not shown.
+TERM=xterm-256color ui_test 32 52 'yes\n' 'ui_colours; PASSWORD_WAS_GENERATED=0; ui_confirm'
+yes_ grep -qF $'1;38;5;160myes\e' "$TMP/screen"
+yes_ grep -qF $'1;38;5;160mset\e' "$TMP/screen"
+yes_ grep -qF $'38;5;27mAlready set' "$TMP/screen"
+no_  grep -qF Secret123 "$TMP/screen"
+yes_ grep -qF 'Type yes to install, or set for settings.' <<<"$(screen)"   # the colours take no room
+# What goes on (the download, at first) is not in the grey of what is not due.
+TERM=xterm-256color ui_test 28 96 '' 'ui_colours; UI_STEPS=(one two); UI_WEIGHTS=(50 50); ui_progress_body 0 0 0 0 "from deb.debian.org"; ui_draw a b c'
+yes_ grep -qF $'38;5;27mfrom deb.debian.org' "$TMP/screen"
 TERM=linux ui_test 28 96 '' 'ui_colours; ui_new; ui_draw a b c'
 no_  grep -qE '48:|48;5|]4;' "$TMP/screen"
 yes_ grep -qF $'\e]104;25\a' <<<"$(UE_DEEP=x end_with 'Error: x\n')"   # and back at the end

@@ -2,14 +2,15 @@
 
 Releases, newest first.
 
-## 2.4.0 (2026-12-26)
+## 2.4.0 (2026-12-27)
 
 - **A full-screen interface**: steps, a progress bar and the download speed, on
   a phone, a desktop terminal or a provider's console. It is still one Bash
-  script and installs nothing for it.
+  script and installs nothing for it. Its colours are those of GateNova's
+  installer.
 - **`yes` is still all it takes.** One screen shows the system, the network
   settings, the password and every disk, with the one to be erased marked.
-  Typing `s` there opens the settings (system, disk, SSH port, DNS servers,
+  Typing `set` there opens the settings (system, disk, SSH port, DNS servers,
   password) for those who want to change something without starting over.
 - **Preparing and installing are told apart.** Debian is installed after the
   restart, when SSH is off. The last screen says that the installation starts
@@ -23,7 +24,7 @@ Releases, newest first.
   alike (0 O 1 l I). It is easier to read and to type on a phone.
 - Changed configuration files are kept when OsNova's tools are installed,
   instead of asking.
-- 257 offline checks.
+- 273 offline checks.
 
 ## 2.3.6 (2026-12-26)
 

@@ -36,7 +36,7 @@ bash reinstall.sh
 bash reinstall.sh -u 24 -p "YourPassword" --port 2222
 ```
 
-OsNova looks at the server, shows what will be installed and which disk is erased, and starts when you type `yes`. Nothing else has to be filled in. Type `s` instead to change the system, disk, SSH port, DNS servers or password on the spot.
+OsNova looks at the server, shows what will be installed and which disk is erased, and starts when you type `yes`. Nothing else has to be filled in. Type `set` instead to change the system, disk, SSH port, DNS servers or password on the spot.
 
 One-line form, without saving the script first:
 
