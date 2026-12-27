@@ -2,7 +2,7 @@
 
 > Deterministic OS reinstallation for VPS and bare-metal servers.
 
-[![Version](https://img.shields.io/badge/version-v2.3.6-blue.svg)](https://github.com/harryheros/osnova/releases)
+[![Version](https://img.shields.io/badge/version-v2.4.0-blue.svg)](https://github.com/harryheros/osnova/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](#license)
 [![CI](https://github.com/harryheros/osnova/actions/workflows/ci.yml/badge.svg)](https://github.com/harryheros/osnova/actions/workflows/ci.yml)
 [![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey.svg)](#quick-start)
@@ -13,6 +13,8 @@
 OsNova reinstalls Debian or Ubuntu from the running system, using only official upstream installers and images — no rescue ISO or recovery environment needed. Network settings are carried over, so the server comes back on the same IP.
 
 Use only on systems you own or are authorized to manage.
+
+![OsNova's only question: the system, the network, the disks, and yes to start](docs/images/confirm.png)
 
 > [!WARNING]
 > OsNova **erases the target disk**. All data on it is permanently destroyed. The target is the disk holding the running root filesystem; every disk is listed, with the target marked, before you confirm. Ctrl+C at any point before the disk is written stops OsNova; during the final countdown it also puts GRUB back as it was. Once the write has started it runs to its end, even if the SSH connection drops.
@@ -34,6 +36,8 @@ bash reinstall.sh
 bash reinstall.sh -u 24 -p "YourPassword" --port 2222
 ```
 
+OsNova looks at the server, shows what will be installed and which disk is erased, and starts when you type `yes`. Nothing else has to be filled in. Type `s` instead to change the system, disk, SSH port, DNS servers or password on the spot.
+
 One-line form, without saving the script first:
 
 ```bash
@@ -50,10 +54,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/harryheros/osnova/main/os/re
 | `--port PORT` | SSH port | 22 |
 | `--dns "IP1 IP2"` | DNS servers, IPv4 or IPv6 | `1.1.1.1 1.0.0.1` |
 | `--disk /dev/XXX` | Target disk | The disk holding `/` |
-| `-f`, `--force` | Skip the confirmation prompt | — |
+| `-f`, `--force` | Ask nothing, print plain text | — |
+| `--plain` | Plain text, with the confirmation | — |
 | `-v`, `-h` | Show the version, or help | — |
 
 A generated password is shown before the reboot. `--disk` is required when the root filesystem spans several disks or cannot be traced to one; OsNova never guesses.
+
+The full-screen interface needs a terminal of at least 46 by 20 characters and Bash 5. Elsewhere, OsNova prints plain text and asks for `yes` as before.
 
 Example:
 
@@ -73,7 +80,7 @@ Works from Debian, Ubuntu and RHEL-family hosts (CentOS, Rocky, Alma), on BIOS a
 
 ## How it works
 
-**Debian**: downloads the official netboot installer, adds an automated preseed, boots into it once through a temporary GRUB entry, and installs unattended. The installer recognizes the target disk by its content, not by its name, and uses the network card the address belongs to.
+**Debian**: downloads the official netboot installer, adds an automated preseed, boots into it once through a temporary GRUB entry, and installs unattended. The installation itself runs after that restart: SSH is off for several minutes, until the new system is up. The installer recognizes the target disk by its content, not by its name, and uses the network card the address belongs to.
 
 **Ubuntu**: downloads the official cloud image, verifies it against Ubuntu's `SHA256SUMS` (no checksum, no install), configures it (password, SSH, network, DNS), copies it into memory (the disk it is written over also holds the downloaded file), then writes it over the disk with direct I/O and reboots.
 

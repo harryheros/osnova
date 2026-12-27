@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Project: OsNova - System Deployment & Reinstallation Engine
-# Version: 2.3.6
+# Version: 2.4.0
 # Description: BIOS + UEFI compatible automated network installer
 #              for Debian and Ubuntu systems on VPS and bare-metal servers.
 #
@@ -23,16 +23,19 @@ OS_TYPE="debian"
 RELEASE=""
 SSH_PORT="22"
 ROOT_PASS=""
-VERSION="2.3.6"
+VERSION="2.4.0"
 TARGET_DISK=""
 PASSWORD_WAS_GENERATED=0
 DEFAULT_DNS="1.1.1.1 1.0.0.1"
 DNS_SERVERS="$DEFAULT_DNS"
 FORCE_MODE=0
+PLAIN_MODE=0
 IPV6_USABLE=1
 
 generate_random_password() {
-    tr -dc 'A-Za-z0-9!@#%^*_+=' </dev/urandom | head -c 20
+    # Letters and digits, without those that look alike (0 O 1 l I): easy to
+    # read and to type on a phone. 20 of them are 116 bits.
+    tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 20
 }
 
 # ==============================================================================
@@ -510,6 +513,793 @@ release_nbd() {   # DEVICE IMAGE
     return 1
 }
 
+# ==============================================================================
+# FULL-SCREEN INTERFACE
+# Pure Bash and ANSI colours, the look of GateNova's installer. It is only a
+# layer in front: the work prints what it always printed, into a log, and the
+# screen shows the steps. Without a terminal, with --force or --plain, or on a
+# screen that is too small, OsNova is the text program it was.
+# ==============================================================================
+UI=0                  # 1 while the interface is on
+UI_ROWS=24 UI_COLS=80
+UI_DIR="" UI_STTY="" UI_PAINTER=""
+UI_BODY=()            # the lines of the window being built
+UI_SHOWN=()           # the rows on the screen: only changed ones are sent
+UI_KEYS_ONLY=0        # 1 while the disk is overwritten: no program is started
+
+# Styles are single control characters inside the text, so a line is as wide as
+# it is long without them.
+S0=$'\002'   # text
+SK=$'\003'   # quiet: what is not due yet
+SH=$'\016'   # names and small headings
+SR=$'\004'   # what will be lost, or must not be missed
+SG=$'\005'   # accent
+SI=$'\006'   # the field and the chosen line
+SO=$'\020'   # done
+SL=$'\017'   # a bar: lines beginning with it are drawn with # and . as strokes
+UI_STYLES="$S0$SK$SH$SR$SG$SI$SO$SL"
+UE_PAGE="" UE_LOGO="" UE_NOVA="" UE_EDGE="" UE_BODY="" UE_KEY="" UE_HEAD="" UE_TITLE="" UE_ACCENT="" UE_OK="" UE_RED="" UE_PICK=""
+UE_TILE="" UE_RIM="" UE_WALL="" UE_LIT="" UE_SHADE="" UE_DARK="" UE_TOP="" UE_FOOT=""   # the window's edges, where there are 256 colours
+UE_DEEP=""   # asks the terminal for a deeper blue
+UE_BAR="▄"   # what bars are made of
+
+# A grey window on blue, with grey text and clear colours for what matters:
+# green for done, bright blue for what is yours to use, and red for what is
+# lost or must not be missed. Without 256 colours, the 16 every terminal has.
+# With them, page and tiles are coloured twice: from the 256, and then exactly,
+# in the notation (48:2::R:G:B) that terminals without exact colours pass over.
+# The exact blue differs from row to row, lighter towards the lower end.
+SB=$'\021'   # stands for the exact blue of a row
+UI_SKY=(0 60 156 48 120 204)   # the first row, the last row
+ui_colours() {
+    local page=$'\e[0;48;5;25' win=$'\e[0;48;5;252' tile=$'\e[0;48;5;253' between=$'m\e[48:2::223:223:223m'
+    UE_TILE="" UE_DEEP="" UE_BAR="▄"
+    case "${TERM:-}" in
+        *256color*)
+            UE_PAGE="$page;38;5;231m$SB" UE_LOGO="$page;1;38;5;231m$SB" UE_NOVA="$page;1;38;5;81m$SB" UE_EDGE="$win;38;5;245m"
+            UE_BODY="$win;38;5;237m" UE_KEY="$win;38;5;239m" UE_HEAD="$win;1;38;5;236m"
+            UE_ACCENT="$win;38;5;26m" UE_OK="$win;1;38;5;28m" UE_RED="$win;1;38;5;160m"
+            UE_PICK=$'\e[0;1;38;5;231;48;5;27m'
+            UE_TILE="$tile;38;5;237$between" UE_TITLE="$tile;1;38;5;27$between" UE_RIM="$tile;38;5;231$between" UE_WALL="$tile;38;5;243$between"
+            UE_LIT="$win;38;5;231m" UE_SHADE="$win;38;5;243m" UE_DARK="$win;38;5;235m"
+            UE_TOP="$page;38;5;231m$SB" UE_FOOT="$page;38;5;235m$SB"
+            UE_BAR="▃"   # not in the font of a provider's console
+            # The page's blue where only the 256 can be changed, not exceeded
+            UE_DEEP=$'\e]4;25;rgb:00/47/a2\a' ;;
+        *)
+            UE_PAGE=$'\e[0;37;44m' UE_LOGO=$'\e[0;1;97;44m' UE_NOVA=$'\e[0;1;96;44m' UE_EDGE=$'\e[0;90;47m'
+            UE_BODY=$'\e[0;30;47m' UE_KEY=$'\e[0;30;47m' UE_HEAD=$'\e[0;1;30;47m' UE_TITLE=$'\e[0;1;30;47m' UE_ACCENT=$'\e[0;34;47m' UE_OK=$'\e[0;32;47m' UE_RED=$'\e[0;31;47m'
+            UE_PICK=$'\e[0;97;44m' ;;
+    esac
+}
+ui_sky() {   # ROW TEXT -> REPLY with the exact blue of that row
+    local i=$1 n=$((UI_ROWS - 1)) blue
+    printf -v blue '\e[48:2::%d:%d:%dm' $((UI_SKY[0] + (UI_SKY[3] - UI_SKY[0]) * i / n)) \
+        $((UI_SKY[1] + (UI_SKY[4] - UI_SKY[1]) * i / n)) $((UI_SKY[2] + (UI_SKY[5] - UI_SKY[2]) * i / n))
+    REPLY="${2//$SB/"$blue"}"
+}
+
+ui_rep() {   # CHARACTER COUNT -> REPLY
+    printf -v REPLY '%*s' "$2" ''
+    REPLY="${REPLY// /$1}"
+}
+
+ui_fit() {   # TEXT WIDTH -> REPLY, padded or cut to exactly WIDTH columns
+    # shellcheck disable=SC2178  # the brackets are a pattern, not an index
+    local t="${1//[$UI_STYLES]/}"
+    if [ "${#t}" -gt "$2" ]; then
+        REPLY="${t:0:$2 - 1}~"
+    else
+        printf -v REPLY '%s%*s' "$1" $(($2 - ${#t})) ''
+    fi
+}
+
+ui_paint() {   # TEXT -> REPLY with the colours of a line in the window
+    REPLY="$1"
+    REPLY="${REPLY//$S0/"$UE_BODY"}"
+    REPLY="${REPLY//$SK/"$UE_KEY"}"
+    REPLY="${REPLY//$SH/"$UE_HEAD"}"
+    REPLY="${REPLY//$SR/"$UE_RED"}"
+    REPLY="${REPLY//$SG/"$UE_ACCENT"}"
+    REPLY="${REPLY//$SI/"$UE_PICK"}"
+    REPLY="${REPLY//$SO/"$UE_OK"}"
+    REPLY="${REPLY//$SL/"$UE_EDGE"}"
+}
+
+ui_width() { REPLY=$((UI_COLS - 6 < 64 ? UI_COLS - 6 : 64)); }
+
+# --- Lines of the window ---
+ui_new()  { UI_BODY=(); }
+ui_line() { UI_BODY+=("$1"); }
+ui_rule() { UI_BODY+=(""); }
+ui_text() {   # TEXT [STYLE]: wrapped to the window
+    local word line="" w
+    ui_width; w=$((REPLY - 2))
+    for word in $1; do
+        if [ -n "$line" ] && [ $((${#line} + 1 + ${#word})) -gt "$w" ]; then
+            UI_BODY+=("${2:-}$line"); line="$word"
+        else
+            line="${line:+$line }$word"
+        fi
+    done
+    [ -z "$line" ] || UI_BODY+=("${2:-}$line")
+}
+ui_kv() {   # KEY VALUE [STYLE]: a value too long for the line goes on below
+    local v="$2" w k
+    ui_width; w=$((REPLY - 13))
+    printf -v k '%-10s' "$1"
+    while [ "${#v}" -gt "$w" ]; do
+        UI_BODY+=("$SH$k ${3:-$S0}${v:0:w}"); v="${v:w}"; k="          "
+    done
+    UI_BODY+=("$SH$k ${3:-$S0}$v")
+}
+ui_bar() {   # PERCENT TEXT
+    local w f a b
+    ui_width; w=$((REPLY - 17)); f=$(($1 * w / 100))
+    ui_rep '#' "$f"; a="$REPLY"; ui_rep '.' $((w - f)); b="$REPLY"
+    printf -v REPLY '%s%s%s%s  %3d%%  %s' "$SG$a" "$SL" "$b" "$SK" "$1" "$2"
+    UI_BODY+=("$SL$REPLY")   # drawn as blocks by ui_draw
+}
+
+# --- The screen ---
+ui_size() {   # sets UI_ROWS and UI_COLS
+    local r c
+    read -r r c < <(stty size <&5 2>/dev/null)
+    [ "${r:-0}" -gt 0 ] || r=24
+    [ "${c:-0}" -gt 0 ] || c=80
+    if [ "$r" != "$UI_ROWS" ] || [ "$c" != "$UI_COLS" ]; then
+        UI_ROWS=$r UI_COLS=$c UI_SHOWN=()
+        return 0
+    fi
+    return 1
+}
+
+ui_draw() {   # PART TITLE FOOTER: header, window with UI_BODY, footer
+    local part="$1" title="$2" footer="$3" w left right top room i r n l out="" pad edge all in gap=" " ground="" high=0 last
+    local -a b=() rows=()
+    ui_width; w=$REPLY; n=$((UI_COLS - w))
+    if [ -n "$UE_TILE" ]; then
+        if [ "$n" -ge 12 ]; then ground=" "; elif [ "$n" -lt 8 ]; then gap=""; fi
+        all=$((w + 6 + 2 * (${#gap} + ${#ground}))) room=$((UI_ROWS - 6))
+    else
+        all=$((w + 4)) room=$((UI_ROWS - 5))
+    fi
+    b=("" "${UI_BODY[@]}" "")
+    if [ "${#b[@]}" -gt "$room" ]; then   # a low screen: without blank lines, then the end of it
+        b=(); for l in "${UI_BODY[@]}"; do [ -z "$l" ] || b+=("$l"); done
+        n=$((${#b[@]} - room)); [ "$n" -le 0 ] || b=("${b[@]:n}")
+    fi
+    n=$((${#b[@]} + 2))   # rows of the window
+    if [ -n "$UE_TILE" ]; then
+        # The title has a row of tiles above and below it where there is room.
+        n=$((n + 2)); [ "$n" -gt $((UI_ROWS - 4)) ] || { high=1; n=$((n + 2)); }
+    fi
+    left=$(((UI_COLS - all) / 2)); right=$((UI_COLS - left - all)) in=$((w + 2 * ${#gap}))
+    top=$((1 + (UI_ROWS - 2 - n) / 2)); [ "$top" -ge 1 ] || top=1
+
+    n=$((UI_COLS - ${#VERSION} - ${#part} - 14))
+    if [ "$n" -lt 1 ]; then part=""; n=$((UI_COLS - ${#VERSION} - 14)); fi
+    printf -v 'rows[0]' '%s  ◆ %sOs%sNova%s  %s%*s%s  ' "$UE_NOVA" "$UE_LOGO" "$UE_NOVA" "$UE_PAGE" "$VERSION" "$n" '' "$part"
+    [ "${#footer}" -le $((UI_COLS - 4)) ] || footer="${footer##*    }"
+    ui_fit "  $footer" "$UI_COLS"; rows[UI_ROWS - 1]="$UE_PAGE$REPLY"
+
+    [ "${#title}" -le $((w - 3)) ] || title="${title:0:w - 4}~"
+    printf -v pad '%s%*s' "$UE_PAGE" "$left" ''
+    printf -v edge '%s%*s' "$UE_PAGE" "$right" ''
+    r=$top
+    if [ -n "$UE_TILE" ]; then
+        # Level ground with a ring of tiles laid near its edge, like around a
+        # pool. The ground is one grey inside and out; the tiles are lighter
+        # and stand out. Every edge is lit from the upper left.
+        if [ "$left" -gt 0 ]; then
+            printf -v pad '%s%*s%s▕' "$UE_PAGE" $((left - 1)) '' "$UE_TOP"
+            printf -v edge '%s▏%s%*s' "$UE_FOOT" "$UE_PAGE" $((right - 1)) ''
+        fi
+        ui_rep '▔' "$all"; rows[r]="$pad$UE_LIT$REPLY$edge"
+        ui_rep '▁' "$all"; last="$pad$UE_DARK$REPLY$edge"
+        pad="$pad$UE_LIT$ground▕" edge="$UE_SHADE▏$ground$edge" n=$((in + 4))
+        if [ "$high" = 1 ]; then
+            ui_rep '▔' "$n"; rows[r + 1]="$pad$UE_RIM$REPLY$edge"
+            ui_fit "" "$n"; rows[r + 3]="$pad$UE_TILE$REPLY$edge"
+        fi
+        ui_fit "  $gap $title" "$n"   # above the text
+        r=$((r + 1 + high)); rows[r]="$pad$UE_TITLE$REPLY$edge"; r=$((r + high))
+        ui_rep '▁' "$n"; room="$pad$UE_WALL$REPLY$edge"
+        pad="$pad$UE_TILE $UE_WALL▕" edge="$UE_RIM▏$UE_TILE $edge"
+    else
+        ui_rep '─' $((w - ${#title} - 1)); rows[r]="$pad$UE_EDGE┌─ $UE_TITLE$title $UE_EDGE$REPLY┐$edge"
+        pad="$pad$UE_EDGE│" edge="$UE_EDGE│$edge"
+    fi
+    for i in "${!b[@]}"; do
+        l="${b[i]}"
+        case "$l" in
+            "$SI"*) ui_fit "$l" "$w" ;;
+            *)      ui_fit " $l" "$w" ;;
+        esac
+        REPLY="$S0$gap$REPLY$S0$gap"
+        case "$l" in "$SL"*) REPLY="${REPLY//#/$UE_BAR}"; REPLY="${REPLY//./$UE_BAR}" ;; esac
+        ui_paint "$REPLY"
+        if [ -n "$UE_TILE" ] && [ -z "$l" ]; then   # the window's upper and lower edge
+            if [ "$i" -eq 0 ]; then ui_rep '▔' "$in"; REPLY="$UE_SHADE$REPLY"; fi
+            if [ "$i" -eq $((${#b[@]} - 1)) ]; then ui_rep '▁' "$in"; REPLY="$UE_LIT$REPLY"; fi
+        fi
+        r=$((r + 1)); rows[r]="$pad$REPLY$edge"
+    done
+    if [ -n "$UE_TILE" ]; then
+        rows[r + 1]="$room" rows[r + 2]="$last"
+    else
+        ui_rep '─' $((w + 2)); rows[r + 1]="${pad%│}└$REPLY┘${edge#*│}"
+    fi
+
+    [ "${#UI_SHOWN[@]}" -gt 0 ] || out="$UE_DEEP"$'\e[0m\e[2J\e[?25l'
+    printf -v l '%s%*s' "$UE_PAGE" "$UI_COLS" ''
+    for ((i = 0; i < UI_ROWS; i++)); do
+        r="${rows[i]:-$l}"
+        [ "$r" != "${UI_SHOWN[i]:-}" ] || continue
+        UI_SHOWN[i]="$r"
+        [ -z "$UE_TILE" ] || { ui_sky "$i" "$r"; r="$REPLY"; }
+        out+=$'\e['"$((i + 1));1H$r"
+    done
+    [ -z "$out" ] || printf '%s\e[0m' "$out" >&3 2>/dev/null || true
+}
+
+# --- Keys ---
+ui_key() {   # -> REPLY: up, down, enter, esc, back, resize, or the character
+    local k a rc
+    while :; do
+        IFS= read -rsn1 -t 1 -u 5 k && break
+        rc=$?
+        if [ "$rc" -gt 128 ]; then   # nothing typed for a second
+            if ui_size; then REPLY=resize; return 0; fi
+            continue
+        fi
+        exit 1   # the terminal is gone
+    done
+    case "$k" in
+        '')            REPLY=enter ;;
+        $'\177'|$'\b') REPLY=back ;;
+        $'\e')
+            REPLY=esc
+            IFS= read -rsn1 -t 0.1 -u 5 a || return 0
+            case "$a" in '['|O) ;; *) return 0 ;; esac
+            while IFS= read -rsn1 -t 0.1 -u 5 a; do
+                case "$a" in A) REPLY=up; return 0 ;; B) REPLY=down; return 0 ;; [0-9\;]) ;; *) break ;; esac
+            done
+            REPLY=other ;;
+        *) REPLY="$k" ;;
+    esac
+}
+ui_flush_keys() { local k; while IFS= read -rsn1 -t 0.01 -u 5 k; do :; done; }
+
+# --- Dialogs ---
+# ui_menu PART TITLE FOOTER START: the lines in UI_BODY, then MENU_KEYS and
+# MENU_VALUES ("---" is a rule). REPLY is the number chosen; Esc returns 1.
+MENU_KEYS=() MENU_VALUES=()
+ui_menu() {
+    local sel="$4" i n w num kw=9
+    local -a head=("${UI_BODY[@]}")
+    for i in "${MENU_KEYS[@]}"; do [ "${#i}" -le "$kw" ] || kw=${#i}; done
+    ui_flush_keys
+    while :; do
+        UI_BODY=("${head[@]}"); ui_width; w=$REPLY; num=0
+        for i in "${!MENU_KEYS[@]}"; do
+            if [ "${MENU_KEYS[i]}" = "---" ]; then ui_rule; continue; fi
+            num=$((num + 1))
+            printf -v n ' %d %-*s  ' "$num" "$kw" "${MENU_KEYS[i]}"
+            if [ "$i" = "$sel" ]; then
+                ui_fit "$n${MENU_VALUES[i]}" "$w"; UI_BODY+=("$SI$REPLY")
+            else
+                printf -v n '%d %s%-*s%s  ' "$num" "$SH" "$kw" "${MENU_KEYS[i]}" "$S0"
+                UI_BODY+=("$n${MENU_VALUES[i]}")
+            fi
+        done
+        ui_draw "$1" "$2" "$3"
+        ui_key
+        case "$REPLY" in
+            up|k)   i=$sel; while :; do i=$(((i - 1 + ${#MENU_KEYS[@]}) % ${#MENU_KEYS[@]})); [ "${MENU_KEYS[i]}" = "---" ] || break; done; sel=$i ;;
+            down|j) i=$sel; while :; do i=$(((i + 1) % ${#MENU_KEYS[@]})); [ "${MENU_KEYS[i]}" = "---" ] || break; done; sel=$i ;;
+            enter)  REPLY=$sel; return 0 ;;
+            esc)    return 1 ;;
+            [1-9])
+                num=0
+                for i in "${!MENU_KEYS[@]}"; do
+                    [ "${MENU_KEYS[i]}" != "---" ] || continue
+                    num=$((num + 1)); [ "$num" != "$REPLY" ] || { REPLY=$i; return 0; }
+                done ;;
+        esac
+    done
+}
+
+# ui_input PART TITLE FOOTER LABEL TEXT [hidden]: a field under the lines in
+# UI_BODY. REPLY is what was typed; Esc returns 1.
+ui_input() {
+    local label="$4" text="$5" hidden="${6:-}" shown w
+    local -a head=("${UI_BODY[@]}")
+    ui_flush_keys
+    while :; do
+        UI_BODY=("${head[@]}"); ui_width; w=$((REPLY - ${#label} - 5))
+        shown="$text"
+        if [ -n "$hidden" ]; then ui_rep '*' "${#text}"; shown="$REPLY"; fi
+        [ "${#shown}" -lt "$w" ] || shown="${shown: -$((w - 1))}"
+        ui_fit "$shown""_" "$w"; UI_BODY+=("$label $SI $REPLY$S0")
+        ui_draw "$1" "$2" "$3"
+        ui_key
+        case "$REPLY" in
+            enter) REPLY="$text"; return 0 ;;
+            esc)   return 1 ;;
+            back)  text="${text%?}" ;;
+            up|down|other|resize) ;;
+            [[:print:]]) text+="$REPLY" ;;
+        esac
+    done
+}
+
+ui_message() {   # PART TITLE: shows UI_BODY until Enter
+    ui_flush_keys
+    while :; do
+        ui_draw "$1" "$2" "Enter: change the settings"
+        ui_key
+        case "$REPLY" in enter|esc) return 0 ;; esac
+    done
+}
+
+# --- Progress ---
+# A second process draws while the work runs. It reads the number of the
+# current step from a file and percentages from the log.
+UI_STEPS=()    # "text", or "%text" for a step whose output has a percentage
+UI_WEIGHTS=()
+UI_LATER=()    # steps that come after this part
+UI_HEAD="" UI_LATER_HEAD="" UI_PART="" UI_TITLE="" UI_FOOT=""
+
+ui_clean() {   # LINE -> REPLY: the printable text of a line of output
+    local s="${1%$'\r'}"
+    s="${s##*$'\r'}"
+    while [[ "$s" == *$'\e['*m* ]]; do
+        local a="${s%%$'\e['*}" z="${s#*$'\e['}"
+        s="$a${z#*m}"
+    done
+    s="${s//[^ -~]/}"
+    s="${s#"${s%%[! ]*}"}"
+    REPLY="$s"
+}
+
+ui_progress_body() {   # CURRENT PERCENT TICK SECONDS DETAIL
+    local i total=0 sum=0 spin='/-\|' t
+    ui_new
+    [ -z "$UI_HEAD" ] || ui_line "$SH$UI_HEAD"
+    for i in "${!UI_STEPS[@]}"; do
+        total=$((total + UI_WEIGHTS[i]))
+        if [ "$i" -lt "$1" ]; then
+            sum=$((sum + UI_WEIGHTS[i])); ui_line "${SO}[  OK  ]$S0 ${UI_STEPS[i]#%}"
+        elif [ "$i" -eq "$1" ]; then
+            sum=$((sum + UI_WEIGHTS[i] * $2 / 100)); ui_line "${SG}[  ${spin:$3 % 4:1}   ]$S0 ${UI_STEPS[i]#%}"
+        else
+            ui_line "${SK}[      ] ${UI_STEPS[i]#%}"
+        fi
+    done
+    ui_line ""
+    printf -v t '%02d:%02d' $(($4 / 60)) $(($4 % 60))
+    ui_bar $((sum * 100 / total)) "$t"
+    ui_rule
+    ui_line "$SK${5:-}"
+    if [ "${#UI_LATER[@]}" -gt 0 ]; then
+        ui_rule
+        [ -z "$UI_LATER_HEAD" ] || ui_line "$SH$UI_LATER_HEAD"
+        for t in "${UI_LATER[@]}"; do ui_line "${SK}[      ] $t"; done
+    fi
+}
+
+ui_painter() {
+    local cur=0 want pct=0 tick=0 start=$SECONDS line="" detail=""
+    set +e
+    exec 7<"$UI_DIR/log"
+    while IFS= read -r -u 7 line; do :; done   # from here on only
+    while :; do
+        read -r want < "$UI_DIR/step"
+        kill -0 $$ 2>/dev/null || exit 0       # OsNova itself was killed
+        [ "$want" != stop ] || cur=${#UI_STEPS[@]}
+        if [ "$want" != stop ] && [ "$want" != "$cur" ]; then cur=$want; pct=0; detail=""; fi
+        while line=""; IFS= read -r -u 7 line || [ -n "$line" ]; do
+            if [[ "${UI_STEPS[cur]:-}" == %* ]] && [[ "$line" =~ ([0-9]{1,3})(\.[0-9]+)?(/100)?%[^%]*$ ]]; then
+                pct=$((10#${BASH_REMATCH[1]})); [ "$pct" -le 100 ] || pct=100
+                # wget: "... 41% 18.2M 21s"
+                if [[ "$line" =~ %\ *([0-9.]+)([KM])\ +([0-9hms]+)$ ]]; then
+                    detail="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}B/s, ${BASH_REMATCH[3]} left"
+                fi
+                continue
+            fi
+            [[ ! "$line" =~ ^[\ .0-9K]*$ ]] || continue     # the start of such a line
+            ui_clean "$line"; [ -z "$REPLY" ] || detail="$REPLY"
+        done
+        [ "$UI_KEYS_ONLY" = 1 ] || [ $((tick % 8)) != 7 ] || ui_size
+        ui_progress_body "$cur" "$pct" "$tick" $((SECONDS - start)) "$detail"
+        ui_draw "$UI_PART" "$UI_TITLE" "$UI_FOOT"
+        [ "$want" != stop ] || exit 0
+        tick=$((tick + 1))
+        read -r -t 0.25 -u 6 line              # a pause that starts no program
+    done
+}
+
+ui_progress() {   # starts drawing UI_STEPS
+    [ "$UI" = 1 ] || return 0
+    echo 0 > "$UI_DIR/step"
+    ui_painter 9>&- &
+    UI_PAINTER=$!
+}
+ui_step() {   # NUMBER, from 0
+    [ "$UI" = 1 ] && [ -n "$UI_PAINTER" ] || return 0
+    echo "$1" > "$UI_DIR/step"
+    echo >&6
+}
+ui_progress_stop() {
+    [ -n "$UI_PAINTER" ] || return 0
+    echo stop > "$UI_DIR/step"; echo >&6
+    wait "$UI_PAINTER" 2>/dev/null || true
+    UI_PAINTER="" UI_SHOWN=()
+}
+
+# --- On and off ---
+ui_possible() {
+    [ "$FORCE_MODE" -eq 0 ] && [ "$PLAIN_MODE" -eq 0 ] && [ -t 0 ] && [ -t 1 ] || return 1
+    [ "${BASH_VERSINFO[0]}" -ge 5 ] || return 1   # RHEL 8 and older: text
+    case "${TERM:-dumb}" in dumb|unknown) return 1 ;; esac
+    [ "$(stat -f -c %T /run 2>/dev/null)" = tmpfs ] || return 1   # the log must not be on the disk being replaced
+    local r c
+    read -r r c < <(stty size 2>/dev/null)
+    [ "${r:-0}" -ge 20 ] && [ "${c:-0}" -ge 46 ]
+}
+
+ui_start() {
+    UI_DIR="$(mktemp -d /run/osnova.XXXXXX)" || return 0
+    if ! mkfifo "$UI_DIR/tick"; then rm -rf "$UI_DIR"; UI_DIR=""; return 0; fi
+    : > "$UI_DIR/log"
+    export LC_ALL=C
+    # 3: the screen, 5: the keyboard, 6: wakes the painter. What the work
+    # prints goes to the log, and nothing it starts can wait for a key.
+    exec 3>&1 5<&0 6<>"$UI_DIR/tick" 0</dev/null >>"$UI_DIR/log" 2>&1
+    UI_STTY="$(stty -g <&5)"
+    stty -echo -icanon susp undef <&5 2>/dev/null || true
+    UI=1 UI_SHOWN=()
+    ui_colours
+    ui_size || true
+}
+
+# Back to the ordinary terminal. When OsNova stops early, what it printed last
+# is shown there: the error, or the last lines before an unexpected end.
+ui_end() {
+    local first
+    [ "$UI" = 1 ] || return 0
+    UI=0
+    ui_progress_stop
+    [ -z "$UE_DEEP" ] || printf '\e]104;25\a' >&3 2>/dev/null || true   # its own blue again
+    printf '\e[0m\e[2J\e[H\e[?25h' >&3 2>/dev/null || true
+    stty "$UI_STTY" <&5 2>/dev/null || true
+    exec 1>&3 2>&1 0<&5
+    first="$(grep -n -E 'Error:|Aborted' "$UI_DIR/log" | tail -n1 | cut -d: -f1)" || true
+    if [ -n "$first" ]; then
+        # The whole message: from the first of adjoining error lines on
+        while [ "$first" -gt 1 ] && sed -n "$((first - 1))p" "$UI_DIR/log" | grep -q 'Error:'; do first=$((first - 1)); done
+        tail -n +"$first" "$UI_DIR/log"
+    else
+        echo -e "${RED}Error: OsNova stopped unexpectedly. The last output was:${NC}"
+        tail -n 12 "$UI_DIR/log" | sed 's/^/    /'
+        echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+    fi
+    if ! tail -n 3 "$UI_DIR/log" | grep -q 'Aborted' && (umask 077; cat "$UI_DIR/log" > "${OSNOVA_ROOT:-}/var/log/osnova.log") 2>/dev/null; then
+        echo "The full output is in /var/log/osnova.log."
+    fi
+    rm -rf "$UI_DIR"
+}
+
+# --- Names of the chosen system ---
+name_system() {
+    if [ "$OS_TYPE" = "debian" ]; then
+        case "$RELEASE" in
+            "11") REL_NAME="bullseye" ;;
+            "12") REL_NAME="bookworm" ;;
+            *)    REL_NAME="trixie"   ;;
+        esac
+        DISPLAY_NAME="Debian ${RELEASE} (${REL_NAME})"
+        DISPLAY_SHORT="Debian ${RELEASE}"
+    else
+        case "$RELEASE" in
+            "22") REL_NAME="jammy";    FULL_VER="22.04" ;;
+            "26") REL_NAME="resolute"; FULL_VER="26.04" ;;
+            *)    REL_NAME="noble";    FULL_VER="24.04" ;;
+        esac
+        DISPLAY_NAME="Ubuntu ${FULL_VER} (${REL_NAME})"
+        DISPLAY_SHORT="Ubuntu ${FULL_VER}"
+        IMG_URL="https://cloud-images.ubuntu.com/releases/${REL_NAME}/release/ubuntu-${FULL_VER}-server-cloudimg-amd64.img"
+    fi
+}
+
+# --- The screens ---
+ui_password_line() {
+    if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
+        ui_kv Password "$ROOT_PASS" "$SG"
+    else
+        ui_kv Password "the one you chose"
+    fi
+}
+ui_password_reminder() {   # a password they chose themselves needs none
+    [ "$PASSWORD_WAS_GENERATED" -eq 1 ] || return 0
+    ui_rule
+    ui_password_line
+}
+
+# The disks as "NAME SIZE MODEL" lines, without the kernel's virtual ones.
+list_disks() {
+    lsblk -dno NAME,SIZE,TYPE,MODEL 2>/dev/null \
+        | awk '$3 == "disk" && $1 !~ /^(loop|ram|zram|nbd|fd|sr)/ {n = $1; s = $2; $1 = $2 = $3 = ""; sub(/^ +/, ""); print n, s, $0}'
+}
+
+# The name servers this system uses now, at most three; its own local
+# resolver (127.0.0.53) is replaced by the servers behind it.
+current_dns() {
+    local r="${OSNOVA_ROOT:-}" f a list=""
+    f="$r/etc/resolv.conf"
+    if grep -qE '^nameserver +127\.' "$f" 2>/dev/null && [ -r "$r/run/systemd/resolve/resolv.conf" ]; then
+        f="$r/run/systemd/resolve/resolv.conf"
+    fi
+    for a in $(awk '$1 == "nameserver" {print $2}' "$f" 2>/dev/null | head -n 3); do
+        case "$a" in 127.*|::1) continue ;; esac
+        if is_ipv4 "$a" || is_ipv6 "$a"; then list="${list:+$list }$a"; fi
+    done
+    echo "$list"
+}
+
+ui_pick_system() {
+    local -a os=(debian debian debian ubuntu ubuntu ubuntu) rel=(13 12 11 26 24 22)
+    local i sel=0
+    for i in "${!os[@]}"; do [ "${os[i]}${rel[i]}" != "$OS_TYPE$RELEASE" ] || sel=$i; done
+    MENU_KEYS=("Debian 13" "Debian 12" "Debian 11" "Ubuntu 26.04" "Ubuntu 24.04" "Ubuntu 22.04")
+    MENU_VALUES=("trixie" "bookworm, LTS" "bullseye, no more updates" "resolute, LTS" "noble, LTS" "jammy, LTS")
+    ui_new
+    ui_menu "Settings" "System to install" "$UI_FOOT_MENU" "$sel" || return 0
+    OS_TYPE="${os[REPLY]}" RELEASE="${rel[REPLY]}"
+}
+
+ui_pick_disk() {
+    local n s m sel=0 i=0
+    MENU_KEYS=() MENU_VALUES=()
+    while read -r n s m; do
+        [ "/dev/$n" != "$REAL_DISK" ] || sel=$i
+        [ "/dev/$n" != "$ROOT_DISK" ] || m="${m:+$m, }holds this system"
+        printf -v s '%6s' "$s"
+        MENU_KEYS+=("$n"); MENU_VALUES+=("$s  $m"); i=$((i + 1))
+    done < <(list_disks)
+    [ "$i" -gt 0 ] || return 0
+    ui_new
+    ui_text "Everything on the disk you choose will be erased. The other disks are left alone."
+    ui_rule
+    ui_menu "Settings" "Disk to install on" "$UI_FOOT_MENU" "$sel" || return 0
+    REAL_DISK="/dev/${MENU_KEYS[REPLY]}"
+}
+
+ui_pick_port() {
+    local port="$SSH_PORT" bad=""
+    while :; do
+        ui_new
+        ui_text "The new system accepts SSH logins on this port, 1 to 65535. The usual one is 22."
+        [ -z "$bad" ] || ui_text "$bad" "$SR"
+        ui_input "Settings" "SSH port" "$UI_FOOT_INPUT" "Port" "$port" || return 0
+        port="$REPLY"
+        if [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]; then
+            SSH_PORT="$((10#$port))"; return 0
+        fi
+        bad="This is not a port number."
+    done
+}
+
+ui_pick_dns() {
+    local now d bad="" text="$DNS_SERVERS" ok
+    now="$(current_dns)"
+    MENU_KEYS=(Cloudflare Google) MENU_VALUES=("1.1.1.1 1.0.0.1" "8.8.8.8 8.8.4.4")
+    if [ -n "$now" ] && [ "$now" != "${MENU_VALUES[0]}" ] && [ "$now" != "${MENU_VALUES[1]}" ]; then
+        MENU_KEYS+=("As now"); MENU_VALUES+=("$now")
+    fi
+    MENU_KEYS+=(Other) MENU_VALUES+=("type your own, IPv4 or IPv6")
+    local sel=$((${#MENU_KEYS[@]} - 1)) i
+    for i in "${!MENU_VALUES[@]}"; do [ "${MENU_VALUES[i]}" != "$DNS_SERVERS" ] || sel=$i; done
+    ui_new
+    ui_menu "Settings" "DNS servers for the new system" "$UI_FOOT_MENU" "$sel" || return 0
+    if [ "${MENU_KEYS[REPLY]}" != Other ]; then DNS_SERVERS="${MENU_VALUES[REPLY]}"; return 0; fi
+    while :; do
+        ui_new
+        ui_text "One or more addresses, with spaces between them."
+        [ -z "$bad" ] || ui_text "$bad" "$SR"
+        ui_input "Settings" "DNS servers for the new system" "$UI_FOOT_INPUT" "DNS" "$text" || return 0
+        text="${REPLY//,/ }" ok=""
+        bad="Type at least one address."
+        for d in $text; do
+            if is_ipv4 "$d" || is_ipv6 "$d"; then ok="${ok:+$ok }$d"; bad=""; else bad="$d is not an address."; break; fi
+        done
+        if [ -z "$bad" ]; then DNS_SERVERS="$ok"; return 0; fi
+    done
+}
+
+ui_pick_password() {
+    local first bad="" sel=1
+    [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || sel=0
+    MENU_KEYS=(Random "Your own") MENU_VALUES=("20 characters, shown before it starts" "type it twice")
+    ui_new
+    ui_menu "Settings" "Root password" "$UI_FOOT_MENU" "$sel" || return 0
+    if [ "$REPLY" = 0 ]; then
+        [ "$PASSWORD_WAS_GENERATED" -eq 1 ] || ROOT_PASS="$(generate_random_password)"
+        PASSWORD_WAS_GENERATED=1
+        return 0
+    fi
+    while :; do
+        ui_new
+        ui_text "Letters, digits and ! @ # % ^ * _ + = . -"
+        [ -z "$bad" ] || ui_text "$bad" "$SR"
+        ui_input "Settings" "Root password" "$UI_FOOT_INPUT" "Password" "" hidden || return 0
+        first="$REPLY"
+        if [ -z "$first" ]; then bad="The password cannot be empty."; continue; fi
+        if ! is_valid_password "$first"; then bad="It has a character that is not in this list."; continue; fi
+        ui_new
+        ui_text "The same password again."
+        ui_input "Settings" "Root password" "$UI_FOOT_INPUT" "Password" "" hidden || return 0
+        if [ "$REPLY" = "$first" ]; then ROOT_PASS="$first" PASSWORD_WAS_GENERATED=0; return 0; fi
+        bad="The two did not match."
+    done
+}
+
+# Everything here has a value already; one screen, for those who ask for it.
+ui_settings() {
+    local sel=0 disk pass
+    while :; do
+        name_system
+        disk="choose one"
+        [ -z "$REAL_DISK" ] || disk="$REAL_DISK  $(lsblk -dno SIZE "$REAL_DISK" 2>/dev/null | xargs)"
+        pass="your own"
+        [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || pass="random, shown on the next screen"
+        ui_new
+        MENU_KEYS=(System Disk "SSH port" DNS Password --- Done)
+        MENU_VALUES=("$DISPLAY_NAME" "$disk" "$SSH_PORT" "$DNS_SERVERS" "$pass" "" "back, to look at it and confirm")
+        ui_menu "Settings" "Change the settings" "Up/Down or number: choose    Enter: change" "$sel" || REPLY=6
+        sel=$REPLY
+        case "${MENU_KEYS[sel]}" in
+            System)     ui_pick_system ;;
+            Disk)       ui_pick_disk ;;
+            "SSH port") ui_pick_port ;;
+            DNS)        ui_pick_dns ;;
+            Password)   ui_pick_password ;;
+            Done)       if [ -n "$REAL_DISK" ]; then return 0; fi; ui_pick_disk ;;
+        esac
+        sel=6
+    done
+}
+
+# The one screen everybody sees: what will happen, and "yes" to start, as ever.
+ui_confirm() {   # 1: the settings are to be changed
+    local n s m hint="" p erased
+    while :; do
+        ui_new
+        ui_width; erased="All data will be erased"
+        [ "$REPLY" -ge $((19 + ${#erased})) ] || erased="will be erased"
+        ui_kv System "$DISPLAY_NAME"
+        ui_kv IPv4 "$V_IP/$V_PREFIX"
+        [ -z "$V_IP6" ] || ui_kv IPv6 "$V_IP6/$V_PREFIX6"
+        ui_kv "SSH port" "$SSH_PORT"
+        ui_kv DNS "$DNS_SERVERS"
+        ui_password_line
+        ui_rule
+        while read -r n s m; do
+            printf -v p '%-10s %-6s' "$n" "$s"
+            if [ "/dev/$n" = "$REAL_DISK" ]; then ui_line "$SR$p $erased"; else ui_line "$SK$p Will be kept"; fi
+        done < <(list_disks)
+        [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || { ui_rule; ui_text "Save this password. You need it to log in."; }
+        if [ "${#NOTES[@]}" -gt 0 ]; then ui_rule; for p in "${NOTES[@]}"; do ui_text "$p"; done; fi
+        ui_rule
+        ui_text "${hint:-Type yes to install, or s for settings.}"
+        ui_input "Confirm" "Reinstall this server" "Enter: confirm    Ctrl+C: cancel" ">" "" || { hint=""; continue; }
+        case "$REPLY" in
+            yes)      return 0 ;;
+            s|S)      return 1 ;;
+            n|no|q)   say_not_touched; exit 0 ;;
+            *)        hint="Not started. Type yes to install, or s for settings." ;;
+        esac
+    done
+}
+
+ui_problems() {
+    local p
+    ui_new
+    for p in "${PROBLEMS[@]}"; do ui_text "${p^}"; ui_line ""; done
+    ui_message "Settings" "This does not work here"
+}
+
+ui_busy() {   # PART TITLE TEXT
+    [ "$UI" = 1 ] || return 0
+    ui_new; ui_text "$3"; ui_draw "$1" "$2" ""
+}
+
+ui_prepare() {   # the steps before the disk is touched
+    [ "$UI" = 1 ] || return 0
+    UI_PART="Part 1 of 2   Prepare" UI_TITLE="Preparing to install $DISPLAY_SHORT"
+    UI_FOOT="No data has been erased yet    Ctrl+C: cancel"
+    if [ "$OS_TYPE" = "debian" ]; then
+        UI_HEAD="1. Prepare (no data is erased)"
+        UI_STEPS=("%Download the Debian installer" "Add network, SSH and password" "Add the one-time boot entry")
+        UI_WEIGHTS=(60 25 15)
+        UI_LATER_HEAD="2. Install after restart (automatic, no SSH)"
+        UI_LATER=("Erase $REAL_DISK, install $DISPLAY_SHORT" "Start the new system")
+    else
+        UI_HEAD="1. Prepare (no data is erased)"
+        UI_STEPS=("%Download $DISPLAY_SHORT${IMG_MB:+ ($IMG_MB MB)}" "Verify the image (SHA256SUMS)" "Set up network, SSH and password" "Load the image into memory")
+        UI_WEIGHTS=(70 5 15 10)
+        UI_LATER_HEAD="2. Install"
+        UI_LATER=("Write $DISPLAY_SHORT to $REAL_DISK" "Restart into the new system")
+    fi
+    WGET_STYLE="--progress=dot:mega"
+    ui_progress
+}
+
+# The last screen before the point of no return. It stays on the display when
+# the connection ends, so it must not look like a finished installation.
+ui_ready() {   # SECONDS LEFT, or "now"
+    local when="in $1 seconds"
+    [ "$1" != 1 ] || when="in 1 second"
+    [ "$1" != now ] || when="now"
+    ui_new
+    if [ "$OS_TYPE" = "debian" ]; then
+        ui_line "${SR}Installation will begin after restart"
+        ui_line ""
+        ui_text "Your server will restart and install $DISPLAY_SHORT automatically. This may take several minutes."
+        ui_line ""
+        ui_text "SSH will be unavailable during installation. Do not restart or power off the server until it is done."
+    else
+        ui_line "${SR}Installation is about to begin"
+        ui_line ""
+        ui_text "$DISPLAY_SHORT will be written to $REAL_DISK. Your server will restart automatically when finished."
+        ui_line ""
+        ui_text "Installation will continue even if your SSH connection is lost. Do not restart or power off the server."
+    fi
+    ui_password_reminder
+    ui_rule
+    if [ "$OS_TYPE" = "debian" ]; then ui_line "Restarting $when..."; else ui_line "Writing to disk $when..."; fi
+    if [ "$1" = now ]; then
+        ui_draw "Part 1 of 2   Ready" "Ready to install $DISPLAY_SHORT" "Do not power off the server"
+    else
+        ui_draw "Part 1 of 2   Ready" "Ready to install $DISPLAY_SHORT" "No data has been erased yet    Ctrl+C: cancel"
+    fi
+}
+
+# While the disk is written only Bash itself may draw: the programs of this
+# system are on the disk that is being replaced.
+ui_write_start() {
+    [ "$UI" = 1 ] || return 0
+    UI_KEYS_ONLY=1
+    UI_PART="Part 2 of 2   Install" UI_TITLE="Installing $DISPLAY_SHORT" UI_FOOT="Installation continues even if SSH is lost    Do not power off the server"
+    UI_HEAD="2. Install" UI_STEPS=("%Write $DISPLAY_SHORT to $REAL_DISK") UI_WEIGHTS=(100)
+    UI_LATER_HEAD="" UI_LATER=("Restart into the new system")
+    ui_progress
+}
+ui_write_done() {   # ok|failed
+    [ "$UI" = 1 ] || return 0
+    ui_progress_stop
+    ui_new
+    if [ "$1" = ok ]; then
+        ui_line "${SO}[  OK  ]$S0 Write $DISPLAY_SHORT to $REAL_DISK"
+        ui_line "${SG}[  /   ]$S0 Restart into the new system"
+        ui_rule
+        ui_line "Your SSH connection will close now."
+        ui_password_reminder
+        ui_draw "Part 2 of 2   Restart" "$DISPLAY_SHORT is written" ""
+        read -r -t 2 -u 6 _ || true   # until it has reached the other end
+    else
+        ui_text "Writing $REAL_DISK failed. It no longer holds a complete system." "$SR"
+        ui_line ""
+        ui_text "Do not reboot: this session still runs from memory. Reinstall from the provider's panel or a rescue system."
+        ui_draw "Part 2 of 2   Failed" "The disk could not be written" ""
+    fi
+    printf '\e[%d;1H\e[?25h' "$UI_ROWS" >&3
+}
+
+UI_FOOT_MENU="Up/Down or number: choose    Esc: back"
+UI_FOOT_INPUT="Enter: confirm    Esc: back"
+
 # Allow tests to load only the helpers above.
 # shellcheck disable=SC2317  # exit is reached when the script is executed
 if [ "${OSNOVA_LIB_ONLY:-0}" = "1" ]; then return 0 2>/dev/null || exit 0; fi
@@ -528,7 +1318,8 @@ show_help() {
     echo -e "  ${YELLOW}-port PORT, --port PORT${NC} Set SSH port (default: 22)"
     echo -e "  ${YELLOW}--dns \"IP1 IP2\"${NC}         Set DNS servers (default: ${DEFAULT_DNS})"
     echo -e "  ${YELLOW}--disk /dev/XXX${NC}         Target disk (default: the disk holding /)"
-    echo -e "  ${YELLOW}-f, --force${NC}             Skip confirmation prompt"
+    echo -e "  ${YELLOW}-f, --force${NC}             Ask nothing: no interface, no confirmation"
+    echo -e "  ${YELLOW}--plain${NC}                 Plain text instead of the full-screen interface"
     echo -e "  ${YELLOW}-v, --version${NC}           Show version info"
     echo -e "  ${YELLOW}-h, --help${NC}              Show this help"
     echo ""
@@ -665,6 +1456,9 @@ while [[ "$#" -gt 0 ]]; do
         -f|--force)
             FORCE_MODE=1; shift 1
             ;;
+        --plain)
+            PLAIN_MODE=1; shift 1
+            ;;
         -v|--version)
             show_version; exit 0
             ;;
@@ -698,9 +1492,10 @@ if ! take_lock; then
     exit 1
 fi
 
-clear 2>/dev/null || true   # fails without a terminal type (ssh host 'bash ...')
-echo -e "${CYAN}"
-cat << "ASCIIEOF"
+show_banner() {
+    clear 2>/dev/null || true   # fails without a terminal type (ssh host 'bash ...')
+    echo -e "${CYAN}"
+    cat << "ASCIIEOF"
    ____  _____ _   __                 
   / __ \/ ___// | / /___ _   ______ _ 
  / / / /\__ \/  |/ / __ \ | / / __ `/ 
@@ -708,17 +1503,30 @@ cat << "ASCIIEOF"
 \____//____/_/ |_/\____/|___/\__,_/   
  >> System Deployment & Reinstallation Engine <<
 ASCIIEOF
-echo -e "${NC}"
-echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
-echo -e "${GREEN}${BOLD}               OsNova Deployment Engine v${VERSION}${NC}"
-echo -e "${GREEN}                     Copyright (C) 2026 Harry${NC}"
-echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
+    echo -e "${NC}"
+    echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
+    echo -e "${GREEN}${BOLD}               OsNova Deployment Engine v${VERSION}${NC}"
+    echo -e "${GREEN}                     Copyright (C) 2026 Harry${NC}"
+    echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
 
-if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
-    echo -e "\n${YELLOW}${BOLD}No root password was provided.${NC}"
-    echo -e "${YELLOW}A random password has been generated for this installation:${NC}"
-    echo -e "${GREEN}${BOLD}${ROOT_PASS}${NC}"
-    echo -e "${RED}${BOLD}Please save this password now. It will be required after installation.${NC}"
+    if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
+        echo -e "\n${YELLOW}${BOLD}No root password was provided.${NC}"
+        echo -e "${YELLOW}A random password has been generated for this installation:${NC}"
+        echo -e "${GREEN}${BOLD}${ROOT_PASS}${NC}"
+        echo -e "${RED}${BOLD}Please save this password now. It will be required after installation.${NC}"
+    fi
+}
+
+if ui_possible; then ui_start; fi
+if [ "$UI" = 1 ]; then
+    trap ui_end EXIT
+    trap 'echo -e "\n${CYAN}Aborted. The disk has NOT been erased.${NC}"; exit 130' INT TERM HUP PIPE
+    UI_PART="Start" UI_TITLE="Looking at this server" UI_FOOT="Nothing is erased here    Ctrl+C: cancel"
+    UI_STEPS=("Install the tools OsNova needs" "Find the system disk" "Read the network settings")
+    UI_WEIGHTS=(80 5 15)
+    ui_progress
+else
+    show_banner
 fi
 
 echo -e "\n${BOLD}${CYAN}Step: Pre-installing essential tools...${NC}"
@@ -757,7 +1565,9 @@ if command -v apt-get >/dev/null 2>&1; then
         echo -e "${YELLOW}The disk has NOT been erased.${NC}"
         exit 1
     fi
+    # A changed configuration file is kept: nobody may be there to be asked.
     if ! apt-get install -y -o DPkg::Lock::Timeout=300 \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
             curl util-linux wget ca-certificates kexec-tools tar gzip cpio \
             grub2-common cloud-guest-utils e2fsprogs qemu-utils gdisk; then
         echo -e "${RED}Error: installing the tools OsNova needs failed (see the apt output above).${NC}"
@@ -786,6 +1596,13 @@ fi
 
 echo -e "\n${BOLD}${CYAN}Step: Detecting environment and network...${NC}"
 
+# Things worth knowing about this server and choice, and what rules it out:
+# printed, and shown in the interface.
+NOTES=()
+PROBLEMS=()
+notice()  { NOTES+=("$1"); echo -e "${YELLOW}$1${NC}"; }
+problem() { PROBLEMS+=("$1"); echo -e "${RED}Error: $1${NC}"; }   # MESSAGE
+
 # --- Cleanup trap ---
 # Only what this run made is undone. Until 2.3.4 the names were fixed and
 # cleanup ran whenever OsNova ended, so cancelling at the confirmation
@@ -796,6 +1613,7 @@ WORKDIR=""         # private to this run, made after the confirmation
 IMAGE_RAM_DIR=""
 cleanup() {
     local d
+    ui_end
     if [ "$SWAP_TURNED_OFF" -eq 1 ]; then swapon -a 2>/dev/null || true; fi
     [ -n "$WORKDIR" ] || return 0
     for d in root ram efi; do umount "$WORKDIR/$d" 2>/dev/null || true; done
@@ -812,6 +1630,8 @@ trap cleanup EXIT
 trap 'echo -e "\n${CYAN}Aborted. The disk has NOT been erased.${NC}"; exit 130' INT TERM HUP PIPE
 
 # --- Disk Detection ---
+ui_step 1
+ROOT_DISK="$(detect_root_disk || true)"
 if [ -n "$TARGET_DISK" ]; then
     REAL_DISK="$TARGET_DISK"
     if [ ! -b "$REAL_DISK" ] || [ "$(lsblk -dno TYPE "$REAL_DISK" 2>/dev/null)" != "disk" ]; then
@@ -821,23 +1641,28 @@ if [ -n "$TARGET_DISK" ]; then
     fi
     REAL_DISK="$(readlink -f "$REAL_DISK")"   # /dev/disk/by-id/... -> /dev/vda
 else
-    REAL_DISK="$(detect_root_disk || true)"
-    case "$REAL_DISK" in
-        MULTI:*)
-            echo -e "${RED}Error: the root filesystem spans several disks (${REAL_DISK#MULTI:}).${NC}"
-            echo -e "${YELLOW}OsNova installs onto one disk. Choose it explicitly with --disk /dev/XXX.${NC}"
-            exit 1
-            ;;
-        "")
-            echo -e "${RED}Error: could not tell which disk holds the running system.${NC}"
-            lsblk -dno NAME,SIZE,TYPE,MODEL 2>/dev/null | awk '$3=="disk"' | sed 's/^/        /'
-            echo -e "${YELLOW}Choose the disk to erase explicitly with --disk /dev/XXX.${NC}"
-            exit 1
-            ;;
-    esac
+    REAL_DISK="$ROOT_DISK"
+    if [ "$UI" = 1 ]; then
+        case "$REAL_DISK" in MULTI:*) REAL_DISK="" ;; esac   # the interface asks
+    else
+        case "$REAL_DISK" in
+            MULTI:*)
+                echo -e "${RED}Error: the root filesystem spans several disks (${REAL_DISK#MULTI:}).${NC}"
+                echo -e "${YELLOW}OsNova installs onto one disk. Choose it explicitly with --disk /dev/XXX.${NC}"
+                exit 1
+                ;;
+            "")
+                echo -e "${RED}Error: could not tell which disk holds the running system.${NC}"
+                lsblk -dno NAME,SIZE,TYPE,MODEL 2>/dev/null | awk '$3=="disk"' | sed 's/^/        /'
+                echo -e "${YELLOW}Choose the disk to erase explicitly with --disk /dev/XXX.${NC}"
+                exit 1
+                ;;
+        esac
+    fi
 fi
 
 # --- Network Detection ---
+ui_step 2
 # Parse `ip route` by keyword (via/dev) rather than column position: a route
 # without "via" (e.g. "default dev eth0 scope link") would otherwise yield an
 # interface name as the "gateway".
@@ -868,7 +1693,7 @@ gateway4_needs_onlink "$V_IP" "$V_PREFIX" "$V_GATEWAY" && V_ONLINK4=1
 
 NIC_MAC="$(detect_nic_mac "$INTERFACE" || true)"
 if [ -z "$NIC_MAC" ]; then
-    echo -e "${YELLOW}Warning: ${INTERFACE} is not a physical NIC; the new system will configure every Ethernet NIC.${NC}"
+    notice "Warning: ${INTERFACE} is not a physical NIC; the new system will configure every Ethernet NIC."
 fi
 
 # IPv6 (optional). Only a stable global address (no temporary/deprecated/
@@ -907,7 +1732,7 @@ if [ -n "$V_IP6" ] && [ -n "$V_GATEWAY6" ]; then
            || ping -6 -c1 -W3 2606:4700:4700::1111 >/dev/null 2>&1; then
             : # IPv6 works — keep it
         else
-            echo -e "${YELLOW}IPv6 address detected but not reachable — disabling IPv6 (IPv4-only install).${NC}"
+            notice "IPv6 address detected but not reachable: disabling IPv6 (IPv4-only install)."
             V_IP6=""; V_PREFIX6=""; V_GATEWAY6=""
             IPV6_USABLE=0
         fi
@@ -921,87 +1746,90 @@ fi
 
 # IPv6 resolvers are useless (and slow every lookup down) when the new system
 # will have no working IPv6 — keep only IPv4 servers in that case.
-if [ "$IPV6_USABLE" -eq 0 ] || [ -z "$V_IP6" ] || [ -z "$V_GATEWAY6" ]; then
-    DNS_V4_ONLY=""
-    for d in $DNS_SERVERS; do is_ipv4 "$d" && DNS_V4_ONLY="${DNS_V4_ONLY:+$DNS_V4_ONLY }$d"; done
-    if [ "$DNS_V4_ONLY" != "$DNS_SERVERS" ]; then
-        [ -z "$DNS_V4_ONLY" ] && DNS_V4_ONLY="$DEFAULT_DNS"
-        echo -e "${YELLOW}No working IPv6 on this host — using IPv4 DNS only: ${DNS_V4_ONLY}${NC}"
-        DNS_SERVERS="$DNS_V4_ONLY"
+filter_dns() {
+    if [ "$IPV6_USABLE" -eq 0 ] || [ -z "$V_IP6" ] || [ -z "$V_GATEWAY6" ]; then
+        DNS_V4_ONLY=""
+        for d in $DNS_SERVERS; do is_ipv4 "$d" && DNS_V4_ONLY="${DNS_V4_ONLY:+$DNS_V4_ONLY }$d"; done
+        if [ "$DNS_V4_ONLY" != "$DNS_SERVERS" ]; then
+            [ -z "$DNS_V4_ONLY" ] && DNS_V4_ONLY="$DEFAULT_DNS"
+            notice "No working IPv6 on this host: using IPv4 DNS only (${DNS_V4_ONLY})."
+            DNS_SERVERS="$DNS_V4_ONLY"
+        fi
     fi
-fi
+}
 
 V_NETMASK=$(prefix_to_mask "$V_PREFIX")
-
-# --- Resolve display names ---
-if [ "$OS_TYPE" = "debian" ]; then
-    case "$RELEASE" in
-        "11") REL_NAME="bullseye" ;;
-        "12") REL_NAME="bookworm" ;;
-        *)    REL_NAME="trixie"   ;;
-    esac
-    DISPLAY_NAME="Debian ${RELEASE} (${REL_NAME})"
-else
-    case "$RELEASE" in
-        "22") REL_NAME="jammy";    FULL_VER="22.04" ;;
-        "26") REL_NAME="resolute"; FULL_VER="26.04" ;;
-        *)    REL_NAME="noble";    FULL_VER="24.04" ;;
-    esac
-    DISPLAY_NAME="Ubuntu ${FULL_VER} (${REL_NAME})"
-    IMG_URL="https://cloud-images.ubuntu.com/releases/${REL_NAME}/release/ubuntu-${FULL_VER}-server-cloudimg-amd64.img"
-fi
-
-echo -e "      Target OS : ${YELLOW}${DISPLAY_NAME}${NC}"
-echo -e "      Root Disk : ${YELLOW}${REAL_DISK}${NC}"
-echo -e "      IP Config : ${YELLOW}${V_IP} / ${V_NETMASK} via ${V_GATEWAY}${NC}$([ "$V_ONLINK4" -eq 1 ] && echo " (on-link)")"
-echo -e "      Interface : ${YELLOW}${INTERFACE}${NC}${NIC_MAC:+ (MAC ${NIC_MAC})}"
-[ -n "$V_IP6" ] && echo -e "      IPv6      : ${YELLOW}${V_IP6}/${V_PREFIX6}${V_GATEWAY6:+ via ${V_GATEWAY6}}${NC}"
 
 # ==============================================================================
 # PRE-FLIGHT CHECKS (before anything is modified)
 # ==============================================================================
-PREFLIGHT_FAIL=0
 avail_mb() { df -Pm "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+SERVER_NOTES=("${NOTES[@]}")   # about the server; those about the choice are made anew each time
 
-MEM_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
-if [ "$OS_TYPE" = "debian" ] && [ "${MEM_MB:-0}" -lt 512 ]; then
-    echo -e "${YELLOW}Warning: only ${MEM_MB} MB RAM. Below ~512 MB the Debian installer runs in"
-    echo -e "         low-memory mode and may stop at prompts. Ubuntu (-u) avoids the installer.${NC}"
-fi
+# Works out everything that follows from the choice; PROBLEMS is empty when it
+# can be installed here.
+check_choice() {
+    NOTES=("${SERVER_NOTES[@]}") PROBLEMS=()
+    name_system
+    filter_dns
+    echo -e "      Target OS : ${YELLOW}${DISPLAY_NAME}${NC}"
+    echo -e "      Root Disk : ${YELLOW}${REAL_DISK}${NC}"
+    echo -e "      IP Config : ${YELLOW}${V_IP} / ${V_NETMASK} via ${V_GATEWAY}${NC}$([ "$V_ONLINK4" -eq 1 ] && echo " (on-link)")"
+    echo -e "      Interface : ${YELLOW}${INTERFACE}${NC}${NIC_MAC:+ (MAC ${NIC_MAC})}"
+    [ -n "$V_IP6" ] && echo -e "      IPv6      : ${YELLOW}${V_IP6}/${V_PREFIX6}${V_GATEWAY6:+ via ${V_GATEWAY6}}${NC}"
 
-if [ "$OS_TYPE" = "debian" ]; then
-    BOOT_FREE=$(avail_mb /boot)
-    if [ -n "$BOOT_FREE" ] && [ "$BOOT_FREE" -lt 150 ]; then
-        echo -e "${RED}Error: /boot has only ${BOOT_FREE} MB free; the installer needs about 150 MB.${NC}"
-        echo -e "${YELLOW}Remove old kernels (e.g. apt autoremove / package-cleanup --oldkernels) and retry.${NC}"
-        PREFLIGHT_FAIL=1
+    MEM_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
+    if [ "$OS_TYPE" = "debian" ] && [ "${MEM_MB:-0}" -lt 512 ]; then
+        notice "Warning: only ${MEM_MB} MB RAM. Below ~512 MB the Debian installer runs in low-memory mode and may stop at prompts. Ubuntu (-u) avoids the installer."
     fi
-    if [ "$RELEASE" = "11" ]; then
-        echo -e "${YELLOW}Note: Debian 11 reached end of life on 2026-08-31 (no more security updates).${NC}"
+
+    if [ "$OS_TYPE" = "debian" ]; then
+        BOOT_FREE=$(avail_mb /boot)
+        if [ -n "$BOOT_FREE" ] && [ "$BOOT_FREE" -lt 150 ]; then
+            problem "/boot has only ${BOOT_FREE} MB free; the installer needs about 150 MB. Remove old kernels (e.g. apt autoremove / package-cleanup --oldkernels) and retry."
+        fi
+        if [ "$RELEASE" = "11" ]; then
+            notice "Note: Debian 11 reached end of life on 2026-08-31 (no more security updates)."
+        fi
+    else
+        TMP_FREE=$(avail_mb /var/tmp)
+        if [ -n "$TMP_FREE" ] && [ "$TMP_FREE" -lt 1500 ]; then
+            problem "/var/tmp has only ${TMP_FREE} MB free; the Ubuntu image needs at least 1.5 GB."
+        fi
+        # The image is held in memory while it is written over the disk.
+        IMG_MB="$(remote_size_mb "$IMG_URL")"
+        if [ -n "$IMG_MB" ] && ! image_fits_in_memory "$IMG_MB"; then
+            problem "the Ubuntu image (${IMG_MB} MB) is held in memory while it is written over the disk, plus ${IMAGE_HEADROOM_MB} MB to spare; this host has $(mem_available_mb) MB available. Install Debian instead (-d): its installer fetches packages from the network."
+        fi
     fi
+
+    DISK_BYTES=$(lsblk -bdno SIZE "$REAL_DISK" 2>/dev/null || echo 0)
+    if [ "${DISK_BYTES:-0}" -gt 0 ] && [ "$DISK_BYTES" -lt $((4 * 1024 * 1024 * 1024)) ]; then
+        problem "${REAL_DISK} is smaller than 4 GB."
+    fi
+}
+
+say_not_touched() {
+    echo -e "${CYAN}Aborted. The disk was not touched (only the tools OsNova needs were installed).${NC}"
+}
+
+if [ "$UI" = 1 ]; then
+    ui_progress_stop
+    [ -n "$REAL_DISK" ] || ui_settings
+    while :; do
+        ui_busy "Confirm" "Reinstall this server" "One moment..."
+        check_choice
+        if [ "${#PROBLEMS[@]}" -gt 0 ]; then
+            ui_problems
+        elif ui_confirm; then
+            break
+        fi
+        ui_settings
+    done
 else
-    TMP_FREE=$(avail_mb /var/tmp)
-    if [ -n "$TMP_FREE" ] && [ "$TMP_FREE" -lt 1500 ]; then
-        echo -e "${RED}Error: /var/tmp has only ${TMP_FREE} MB free; the Ubuntu image needs at least 1.5 GB.${NC}"
-        PREFLIGHT_FAIL=1
-    fi
-    # The image is held in memory while it is written over the disk.
-    IMG_MB="$(remote_size_mb "$IMG_URL")"
-    if [ -n "$IMG_MB" ] && ! image_fits_in_memory "$IMG_MB"; then
-        echo -e "${RED}Error: the Ubuntu image (${IMG_MB} MB) is held in memory while it is written over the disk,${NC}"
-        echo -e "${RED}       plus ${IMAGE_HEADROOM_MB} MB to spare; this host has $(mem_available_mb) MB available.${NC}"
-        echo -e "${YELLOW}Install Debian instead (-d): its installer runs from memory and fetches packages from the network.${NC}"
-        PREFLIGHT_FAIL=1
-    fi
+    check_choice
+    [ "${#PROBLEMS[@]}" -eq 0 ] || exit 1
 fi
-
-DISK_BYTES=$(lsblk -bdno SIZE "$REAL_DISK" 2>/dev/null || echo 0)
-if [ "${DISK_BYTES:-0}" -gt 0 ] && [ "$DISK_BYTES" -lt $((4 * 1024 * 1024 * 1024)) ]; then
-    echo -e "${RED}Error: ${REAL_DISK} is smaller than 4 GB.${NC}"
-    PREFLIGHT_FAIL=1
-fi
-
-[ "$PREFLIGHT_FAIL" -eq 1 ] && exit 1
 
 echo ""
 echo -e "      Disks on this system (target marked):"
@@ -1009,9 +1837,9 @@ lsblk -dno NAME,SIZE,TYPE,MODEL 2>/dev/null | awk -v t="$(basename "$REAL_DISK")
     '$3 == "disk" { printf "        %s %s\n", ($1 == t ? "=>" : "  "), $0 }'
 
 # ==============================================================================
-# CONFIRMATION PROMPT (skip with --force / -f)
+# CONFIRMATION PROMPT (skip with --force / -f; the interface has asked already)
 # ==============================================================================
-if [ "$FORCE_MODE" -eq 0 ]; then
+if [ "$FORCE_MODE" -eq 0 ] && [ "$UI" = 0 ]; then
     echo ""
     echo -e "${RED}${BOLD}WARNING: This will ERASE ALL DATA on ${REAL_DISK} and reinstall ${DISPLAY_NAME}.${NC}"
     echo -e "${RED}${BOLD}This action is irreversible.${NC}"
@@ -1019,13 +1847,15 @@ if [ "$FORCE_MODE" -eq 0 ]; then
     echo -ne "${YELLOW}Type 'yes' to continue, or anything else to abort: ${NC}"
     read -r CONFIRM
     if [ "$CONFIRM" != "yes" ]; then
-        echo -e "${CYAN}Aborted. The disk was not touched (only the tools OsNova needs were installed).${NC}"
+        say_not_touched
         exit 0
     fi
 fi
 
 WORKDIR="$(mktemp -d /var/tmp/osnova.XXXXXX)"
 IMAGE_RAM_DIR="$WORKDIR/ram"
+WGET_STYLE=""   # how wget shows its progress, when not its own way
+ui_prepare
 
 # ==============================================================================
 # DEBIAN INSTALLATION PATH
@@ -1048,7 +1878,8 @@ install_debian() {
     fi
     # --tries=3 --timeout=30: transient hiccups (mirror DNS jitter, brief TLS
     # reset) shouldn't force the operator to restart the entire reinstall.
-    wget --tries=3 --timeout=30 -O "${WORKDIR}/netboot.tar.gz" "${MIRROR}netboot.tar.gz"
+    wget ${WGET_STYLE:+"$WGET_STYLE"} --tries=3 --timeout=30 -O "${WORKDIR}/netboot.tar.gz" "${MIRROR}netboot.tar.gz"
+    ui_step 1
 
     # --- systemd-networkd configuration for the installed system ---
     # Match the NIC by MAC address: the new system may name it differently
@@ -1359,7 +2190,8 @@ install_ubuntu() {
     IMG_PATH="${WORKDIR}/ubuntu-cloud.img"
     RAW_PATH="${WORKDIR}/ubuntu-cloud.raw"
     echo -e "${CYAN}Downloading Ubuntu ${FULL_VER} cloud image...${NC}"
-    wget --tries=3 --timeout=60 -O "${IMG_PATH}" "${IMG_URL}"
+    wget ${WGET_STYLE:+"$WGET_STYLE"} --tries=3 --timeout=60 -O "${IMG_PATH}" "${IMG_URL}"
+    ui_step 1
 
     # 1. Checksum against Ubuntu's published SHA256SUMS (same directory).
     echo -e "${CYAN}Verifying image checksum...${NC}"
@@ -1398,6 +2230,7 @@ install_ubuntu() {
         exit 1
     fi
 
+    ui_step 2
     # 4. Open the image: NBD if the kernel has it, otherwise a raw copy on
     #    loop devices (Debian's "cloud" kernel and some provider kernels ship
     #    without the nbd module, and RHEL's qemu-img package has no qemu-nbd;
@@ -1589,6 +2422,7 @@ EOF
 
     # 12. Hold the image in memory: the write must not read it back from the
     #     disk it is replacing. A raw image is compressed to qcow2 first.
+    ui_step 3
     local need rc=0
     if [ "$WRITE_FMT" = "qcow2" ]; then
         need="$(image_data_mb "${WRITE_SRC}")"
@@ -1626,6 +2460,7 @@ ubuntu_write_and_reboot() {
     trap '' INT TERM HUP PIPE   # ignored, by the commands started here too
     echo -e "\n${BOLD}${CYAN}Step: Writing Ubuntu to ${REAL_DISK} — do not interrupt...${NC}"
     echo -e "${CYAN}It finishes and reboots by itself, even if this connection drops.${NC}"
+    ui_write_start
     echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
     sync
     if [ -w /proc/sysrq-trigger ]; then
@@ -1638,6 +2473,7 @@ ubuntu_write_and_reboot() {
     if ! write_image "${WRITE_SRC}" "${WRITE_FMT}" "${REAL_DISK}"; then
         echo -e "${RED}${BOLD}Error: writing ${REAL_DISK} failed; it no longer holds a complete system.${NC}"
         echo -e "${RED}Do not reboot: this session still runs from memory. Reinstall from the provider's panel or a rescue system.${NC}"
+        ui_write_done failed
         exit 1
     fi
     blockdev --flushbufs "${REAL_DISK}" 2>/dev/null || true
@@ -1645,6 +2481,7 @@ ubuntu_write_and_reboot() {
     sgdisk -e "${REAL_DISK}" >/dev/null 2>&1 || true
     blockdev --flushbufs "${REAL_DISK}" 2>/dev/null || true
     echo -e "${GREEN}Ubuntu written to disk. Rebooting now.${NC}"
+    ui_write_done ok
     echo b > /proc/sysrq-trigger 2>/dev/null || true
     reboot -f -n 2>/dev/null || true
     systemctl reboot --force --force 2>/dev/null || true
@@ -1701,13 +2538,16 @@ undo_grub_changes() {
 # once the installer entry is the GRUB default, the NEXT reboot, whenever it
 # happens, would start the installer and wipe the disk.
 revert_debian_grub() {
-    echo -e "\n${YELLOW}Aborted — putting GRUB back as it was...${NC}"
+    ui_progress_stop
+    ui_busy "Cancelled" "Putting GRUB back as it was" "One moment: the boot menu is made again without the installer."
+    echo -e "\n${YELLOW}Putting GRUB back as it was...${NC}"
     undo_grub_changes
     echo -e "${CYAN}Aborted. The current system will boot normally.${NC}"
     exit 1
 }
 
 if [ "$OS_TYPE" = "debian" ]; then
+    ui_step 2
     echo -e "\n${BOLD}${CYAN}Step: Patching GRUB bootloader (Debian)...${NC}"
 
     if ! backup_grub_files "$GRUB_BACKUP"; then
@@ -1799,44 +2639,54 @@ fi
 # ==============================================================================
 # SUMMARY
 # ==============================================================================
-echo -e "\n${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
-echo -e "${GREEN}${BOLD}                   OsNova Deployment Summary${NC}"
-echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
-echo -e "  OS       : ${YELLOW}${DISPLAY_NAME}${NC}"
-echo -e "  Disk     : ${YELLOW}${REAL_DISK}${NC}"
-echo -e "  IP       : ${YELLOW}${V_IP}/${V_PREFIX}${NC}"
-echo -e "  Gateway  : ${YELLOW}${V_GATEWAY}${NC}"
-[ -n "$V_IP6" ] && echo -e "  IPv6     : ${YELLOW}${V_IP6}/${V_PREFIX6}${NC}"
-echo -e "  SSH Port : ${YELLOW}${SSH_PORT}${NC}"
-echo -e "  DNS      : ${YELLOW}${DNS_SERVERS}${NC}"
+show_summary() {
+    echo -e "\n${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
+    echo -e "${GREEN}${BOLD}                   OsNova Deployment Summary${NC}"
+    echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
+    echo -e "  OS       : ${YELLOW}${DISPLAY_NAME}${NC}"
+    echo -e "  Disk     : ${YELLOW}${REAL_DISK}${NC}"
+    echo -e "  IP       : ${YELLOW}${V_IP}/${V_PREFIX}${NC}"
+    echo -e "  Gateway  : ${YELLOW}${V_GATEWAY}${NC}"
+    [ -n "$V_IP6" ] && echo -e "  IPv6     : ${YELLOW}${V_IP6}/${V_PREFIX6}${NC}"
+    echo -e "  SSH Port : ${YELLOW}${SSH_PORT}${NC}"
+    echo -e "  DNS      : ${YELLOW}${DNS_SERVERS}${NC}"
 
-if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
-    echo -e "  Password : ${YELLOW}${ROOT_PASS}${NC} ${RED}(generated automatically — save it now)${NC}"
+    if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
+        echo -e "  Password : ${YELLOW}${ROOT_PASS}${NC} ${RED}(generated automatically — save it now)${NC}"
+    else
+        echo -e "  Password : ${GREEN}(custom password set)${NC}"
+    fi
+
+    echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
+
+    if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
+        echo -e "\n${RED}${BOLD}IMPORTANT: Save the generated root password before reboot:${NC} ${YELLOW}${ROOT_PASS}${NC}"
+    fi
+
+    if [ "$OS_TYPE" = "debian" ]; then
+        echo -e "\n${YELLOW}Press Ctrl+C now to abort and restore normal booting.${NC}"
+    fi
+
+    if [ "$OS_TYPE" = "ubuntu" ]; then
+        echo -e "\n${YELLOW}The disk has not been modified yet — press Ctrl+C now to abort safely.${NC}"
+        echo -ne "Writing ${DISPLAY_NAME} to ${REAL_DISK} and rebooting in "
+    else
+        echo -ne "\nRebooting into the Debian installer in "
+    fi
+    for i in {10..1}; do echo -n "$i... "; sleep 1; done
+    echo -e "\n${RED}${BOLD}Rebooting now!${NC}"
+}
+if [ "$UI" = 1 ]; then
+    ui_progress_stop
+    for i in {10..1}; do ui_ready "$i"; sleep 1; done
+    ui_ready now
 else
-    echo -e "  Password : ${GREEN}(custom password set)${NC}"
+    show_summary
 fi
-
-echo -e "${CYAN}❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊❊${NC}"
-
-if [ "$PASSWORD_WAS_GENERATED" -eq 1 ]; then
-    echo -e "\n${RED}${BOLD}IMPORTANT: Save the generated root password before reboot:${NC} ${YELLOW}${ROOT_PASS}${NC}"
-fi
-
-if [ "$OS_TYPE" = "debian" ]; then
-    echo -e "\n${YELLOW}Press Ctrl+C now to abort and restore normal booting.${NC}"
-fi
-
-if [ "$OS_TYPE" = "ubuntu" ]; then
-    echo -e "\n${YELLOW}The disk has not been modified yet — press Ctrl+C now to abort safely.${NC}"
-    echo -ne "Writing ${DISPLAY_NAME} to ${REAL_DISK} and rebooting in "
-else
-    echo -ne "\nRebooting into the Debian installer in "
-fi
-for i in {10..1}; do echo -n "$i... "; sleep 1; done
-echo -e "\n${RED}${BOLD}Rebooting now!${NC}"
 sync && sleep 2
 
 if [ "$OS_TYPE" = "debian" ]; then
+    [ "$UI" = 0 ] || printf '\e[%d;1H\e[?25h' "$UI_ROWS" >&3
     trap cleanup EXIT   # committed: the installer entry stays
     reboot -f
 else

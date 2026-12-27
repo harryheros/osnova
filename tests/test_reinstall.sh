@@ -31,6 +31,9 @@ no_  is_valid_password 'has space'
 no_  is_valid_password 'dollar$'
 no_  is_valid_password "quote'"
 no_  is_valid_password ''
+PW="$(generate_random_password)"
+yes_ is_valid_password "$PW"
+eq "${#PW}$(tr -d 'A-HJ-NP-Za-km-z2-9' <<<"$PW")" 20 "random password: 20 letters and digits that cannot be mistaken"
 
 yes_ is_ipv4 192.0.2.1
 yes_ is_ipv4 255.255.255.255
@@ -97,13 +100,17 @@ no_ grep -q 'detect_disk_fallback' "$SCRIPT"
 sed -n '/^# --- Disk Detection ---/,/^# --- Network Detection ---/p' "$SCRIPT" > "$TMP/select.sh"
 yes_ grep -q 'detect_root_disk' "$TMP/select.sh"
 for force in 0 1; do
-    OUT="$(TARGET_DISK='' FORCE_MODE=$force RED='' YELLOW='' NC='' bash -c '
-        detect_root_disk() { return 1; }
+    OUT="$(TARGET_DISK='' UI=0 FORCE_MODE=$force RED='' YELLOW='' NC='' bash -c '
+        detect_root_disk() { return 1; }; ui_step() { :; }
         lsblk() { printf "sda 1G disk DATA\nvda 2G disk\n"; }
         source "$1"; echo "GOES ON with $REAL_DISK"' _ "$TMP/select.sh" 2>&1)"
     eq "$?" 1 "an unknown system disk stops OsNova (force=$force)"
     case "$OUT" in *"GOES ON"*) fail "went on without knowing the disk" ;; *"--disk /dev/XXX"*) ok ;; *) fail "no --disk hint" ;; esac
 done
+
+# The interface asks instead, and has no answer ready.
+OUT="$(TARGET_DISK='' UI=1 bash -c 'detect_root_disk() { echo "MULTI:sda sdb "; }; ui_step() { :; }; set -e; source "$1"; echo "[$REAL_DISK]"' _ "$TMP/select.sh")"
+eq "$OUT" "[]" "several disks: the interface starts without one chosen"
 
 # The Debian installer finds the disk by its content: its kernel may name the
 # disks in another order, and it erases what it is given.
@@ -403,7 +410,7 @@ for c in umount swapon losetup qemu-nbd; do
     printf '#!/bin/sh\necho "%s $*" >> "$CLEAN_LOG"\n' "$c" > "$CLEANBIN/$c"; chmod +x "$CLEANBIN/$c"
 done
 export CLEAN_LOG="$TMP/clean.log"
-sed -n '/^LOOP_DEVS=""$/,/^}/p' "$SCRIPT" > "$TMP/cleanup.sh"
+{ echo 'ui_end() { :; }'; sed -n '/^LOOP_DEVS=""$/,/^}/p' "$SCRIPT"; } > "$TMP/cleanup.sh"
 clean() {   # WORKDIR NBD_DEV LOOP_DEVS SWAP
     : > "$CLEAN_LOG"
     PATH="$CLEANBIN:$PATH" bash -c 'source "$1"; WORKDIR=$2 NBD_DEV=$3 LOOP_DEVS=$4 SWAP_TURNED_OFF=$5; cleanup' _ "$TMP/cleanup.sh" "$@"
@@ -501,6 +508,131 @@ yes_ test "$(grep -n '^revert_debian_grub() {' "$SCRIPT" | cut -d: -f1)" -lt "$(
 # system again.
 case "$GRUBSEC" in *'"$c-reboot" "${GRUB_TITLE}" 2>/dev/null || "$c-set-default"'*) ok ;; *) fail "the installer entry is the lasting default" ;; esac
 eq "$(grep -B1 -m1 '^    reboot -f$' "$SCRIPT" | head -n1 | xargs)" "trap cleanup EXIT # committed: the installer entry stays" "EXIT trap reset before the reboot"
+
+# --- Full-screen interface ----------------------------------------------------
+# Drawn into a file, with a file as the keyboard. RAM holds what the script
+# would have worked out by then.
+ui_test() {   # ROWS COLS KEYS CODE: runs CODE, prints the screen's last state
+    : > "$TMP/screen"; printf '%b' "$3" > "$TMP/keys"
+    ( export LC_ALL=C
+      # shellcheck disable=SC2317,SC2329  # called by the code under test
+      stty() { [ "$1" != size ] || echo "$UI_TEST_SIZE"; }
+      # shellcheck disable=SC2317,SC2329
+      list_disks() { echo "vda 40G"; echo "vdb 200G QEMU"; }
+      # shellcheck disable=SC2317,SC2329  # keys typed ahead are dropped, and here they all are
+      ui_flush_keys() { :; }
+      # shellcheck disable=SC2034  # used by the interface
+      { UI=1 UI_ROWS=$1 UI_COLS=$2 UI_TEST_SIZE="$1 $2" UI_DIR="$TMP" NOTES=() PROBLEMS=()
+        OS_TYPE=debian RELEASE=13 DISPLAY_NAME="Debian 13 (trixie)" DISPLAY_SHORT="Debian 13" REAL_DISK=/dev/vda ROOT_DISK=/dev/vda
+        V_IP=203.0.113.25 V_PREFIX=24 V_GATEWAY=203.0.113.1 V_IP6="" SSH_PORT=2222 DNS_SERVERS="1.1.1.1 1.0.0.1"
+        ROOT_PASS=Secret123 PASSWORD_WAS_GENERATED=1; }
+      exec 3>"$TMP/screen" 5<"$TMP/keys"
+      eval "$4" )
+}
+# The rows on the screen at the end, one line each, box characters as ASCII.
+screen() {
+    LC_ALL=C sed $'s/\xe2\x94\x80/-/g; s/\xe2\x94\x82/!/g; s/\xe2\x96[\x83\x84]/#/g; s/\xe2\x97\x86/*/g; s/\xe2\x94[\x8c\x90\x94\x98]/+/g; s/\xe2\x96[\x81\x8f\x94\x95]/+/g' "$TMP/screen" | tr -d '\n' \
+        | sed $'s/\x1b\\[\\([0-9]*\\);1H/\\n\\1|/g' | sed $'s/\x1b\\[[?0-9;:]*[a-zA-Z]//g' \
+        | awk -F'|' 'NF > 1 {row[$1] = substr($0, length($1) + 2); if ($1 + 0 > n) n = $1 + 0} END {for (i = 1; i <= n; i++) print row[i]}'
+}
+for size in "20 46" "24 80" "30 52" "50 200"; do for term in linux xterm-256color; do
+    # shellcheck disable=SC2086  # rows and columns
+    TERM=$term ui_test $size '' 'ui_colours; ui_new; ui_kv Address "2001:0db8:aaaa:bbbb:cccc:dddd:eeee:ffff/64 via fe80::1"; ui_rule
+        ui_text "A sentence that is a good deal longer than one line of the window on any of these screens, so that it has to be wrapped."
+        ui_bar 58 01:42; ui_line "${SR}A warning"; for i in 1 2 3 4 5 6; do ui_line "[  OK  ] line $i"; ui_line ""; done
+        ui_draw "Part 1 of 2   Prepare" "A title" "Nothing has been erased yet    Ctrl+C: cancel"'
+    eq "$(screen | wc -l) $(screen | awk '{print length}' | sort -u | xargs)" "$size" "every row fills the screen exactly ($size, $term)"
+    eq "$(screen | grep -c 'line [1-6]')" 6 "the end of the window is visible ($size, $term)"
+done; done
+eq "$(screen | grep -c 'Ctrl+C: cancel')" 1 "footer"
+ui_test 24 80 '' 'ui_new; ui_line one; ui_draw a b c; exec 3>"$TMP/screen"; UI_BODY=(two); ui_draw a b c'
+eq "$(screen | grep -c .)" 1 "only changed rows are sent again"
+
+keys() { ui_test 24 80 "$1" 'while [ "$(tail -c +1 /dev/null)" = "" ]; do ui_key; echo "$REPLY"; [ "$REPLY" != q ] || exit 0; done' | xargs; }
+eq "$(keys '\e[A\e[B\eOAa7\177\nq')" "up down up a 7 back enter q" "keys"
+
+# As before 2.4.0, "yes" is all it takes. "s" leads to the settings.
+ui_test 28 96 'yes\n' 'ui_confirm; echo "rc=$?"' > "$TMP/ui.out"
+eq "$(cat "$TMP/ui.out")" "rc=0" "one screen, one word"
+for t in 'Debian 13 (trixie)' 203.0.113.25/24 2222 '1.1.1.1 1.0.0.1' Secret123 'Save this password' 'Type yes to install'; do
+    yes_ grep -qF "$t" <<<"$(screen)"
+done
+eq "$(screen | grep -E 'vd[ab]  ' | tr -d '!' | xargs)" "vda 40G All data will be erased vdb 200G Will be kept" "disks on the confirmation"
+ui_test 20 46 'yes\n' 'ui_confirm'
+yes_ grep -qE 'vda +40G +will be erased ' <<<"$(screen)"   # whole on the narrowest screen, too
+eq "$(ui_test 28 96 's\n' 'ui_confirm; echo "rc=$?"')" "rc=1" "s: the settings"
+eq "$(ui_test 28 96 'y\nYES\nyes\n' 'ui_confirm; echo "rc=$?"')" "rc=0" "anything but yes does not start"
+yes_ grep -q 'Not started' <<<"$(ui_test 28 96 'y\n' 'ui_confirm'; screen)"
+eq "$(ui_test 28 96 'no\n' 'say_not_touched() { echo untouched; }; ui_confirm; echo "went on"')" untouched "no: cancelled"
+yes_ grep -qxF '    [ -n "$REAL_DISK" ] || ui_settings' "$SCRIPT"   # they come up unasked only without a disk
+
+# Settings
+eq "$(ui_test 28 96 '35\1771'"$(printf '\\177%.0s' 1 2 3 4 5)"'99999\n'"$(printf '\\177%.0s' 1 2 3 4 5)"'8022\n6' 'ui_settings; echo "$SSH_PORT"')" 8022 "SSH port, after a refused one"
+eq "$(ui_test 28 96 '426' 'current_dns() { echo 10.0.0.2; }; ui_settings; echo "$DNS_SERVERS"')" "8.8.8.8 8.8.4.4" "DNS: a preset"
+eq "$(ui_test 28 96 '436' 'current_dns() { echo 10.0.0.2; }; ui_settings; echo "$DNS_SERVERS"')" "10.0.0.2" "DNS: what the server uses now"
+eq "$(ui_test 28 96 '43'"$(printf '\\177%.0s' {1..20})"'1:2\n'"$(printf '\\177%.0s' {1..20})"'2606:4700:4700::1111, 9.8.7.6\n6' 'current_dns() { :; }; ui_settings; echo "$DNS_SERVERS"')" \
+    "2606:4700:4700::1111 9.8.7.6" "DNS: typed, after a refused one"
+eq "$(ui_test 28 96 '52bad one\nAbc123\nAbc124\nAbc123\nAbc123\n6' 'ui_settings; echo "$ROOT_PASS $PASSWORD_WAS_GENERATED"')" "Abc123 0" "own password, typed twice"
+no_ grep -qF 'Abc123' "$TMP/screen"
+eq "$(ui_test 28 96 '156' 'ui_settings; echo "$OS_TYPE $RELEASE $DISPLAY_SHORT"')" "ubuntu 24 Ubuntu 24.04" "system"
+eq "$(ui_test 28 96 '226' 'ui_settings; echo "$REAL_DISK"')" /dev/vdb "disk"
+eq "$(ui_test 28 96 '\e6' 'ui_settings; echo back')" back "Esc: back to the confirmation"
+
+mkdir -p "$TMP/dnsroot/etc" "$TMP/dnsroot/run/systemd/resolve"
+printf 'nameserver 127.0.0.53\n' > "$TMP/dnsroot/etc/resolv.conf"
+printf 'nameserver 10.0.0.2\nnameserver fe80::1%%eth0\nnameserver 2001:db8::53\n' > "$TMP/dnsroot/run/systemd/resolve/resolv.conf"
+eq "$(OSNOVA_ROOT="$TMP/dnsroot" current_dns)" "10.0.0.2 2001:db8::53" "the servers behind systemd-resolved"
+
+# The last screen stays on the display when the connection ends: it must not
+# read as if Debian were installed, which happens only after the restart.
+ui_test 28 96 '' 'ui_ready now'
+yes_ grep -q 'Installation will begin after restart' <<<"$(screen)"
+yes_ grep -qE 'Password +Secret123' <<<"$(screen)"
+no_  grep -q 'root@' <<<"$(screen)"
+no_  grep -qiE 'complete|finished|success|is installed' <<<"$(screen)"
+ui_test 28 96 '' 'PASSWORD_WAS_GENERATED=0; ui_ready now'
+no_  grep -qiE 'password|secret' <<<"$(screen)"   # their own needs no reminder
+
+# Colours: 256 where the terminal has them, else its own background.
+eq "$(TERM=xterm-256color; ui_colours; ui_sky 0 "$UE_PAGE"; printf '%q' "$REPLY")" "\$'\\E[0;48;5;25;38;5;231m\\E[48:2::${UI_SKY[0]}:${UI_SKY[1]}:${UI_SKY[2]}m'" "256 colours, and the exact one after it"
+eq "$(TERM=linux; ui_colours; printf '%q' "$UE_BODY")" "\$'\\E[0;30;47m'" "a provider's console"
+eq "$(TERM=linux; ui_colours; echo "$UE_TILE$UE_DEEP")" "" "which has neither the frame's characters nor other blues"
+
+# While the disk is overwritten, the drawing starts no program.
+printf 'before 99%%\n' > "$TMP/log"; rm -f "$TMP/tick"; mkfifo "$TMP/tick"
+ui_test 28 96 '' 'unset -f stty list_disks; exec 6<>"$TMP/tick"; PATH=/nonexistent; ui_write_start; read -r -t 0.6 -u 6
+    printf "    (12.00/100%%)\r    (41.02/100%%)\r" >> "$TMP/log"
+    for i in 1 2 3 4; do read -r -t 0.3 -u 6; done; echo stop > "$TMP/step"; wait "$UI_PAINTER"' 2> "$TMP/painter.err"
+eq "$(cat "$TMP/painter.err")" "" "no program is called for"
+yes_ grep -q 'Write Debian 13 to /dev/vda' <<<"$(screen)"
+# Nor may it write a file, as "<<<" does in Bash 5.0: the disk is not there.
+no_  grep -q '<<' <<<"$(declare -f ui_draw ui_sky ui_paint ui_fit ui_rep ui_bar ui_line ui_rule ui_new ui_progress_body ui_painter ui_write_done ui_password_reminder)"
+eq "$(grep -ao ' 41%' "$TMP/screen" | head -n1)" " 41%" "progress read from qemu-img"
+
+# Text instead: without a terminal, with --force or --plain.
+# shellcheck disable=SC2034  # used by ui_possible
+( FORCE_MODE=0 PLAIN_MODE=0; ui_possible < /dev/null ); eq "$?" 1 "no terminal: text"
+yes_ grep -qF '[ "$FORCE_MODE" -eq 0 ] && [ "$PLAIN_MODE" -eq 0 ] && [ -t 0 ] && [ -t 1 ] || return 1' "$SCRIPT"
+
+# An early end shows on the ordinary terminal what went wrong.
+end_with() {   # LOG
+    mkdir -p "$TMP/uidir"; printf '%b' "$1" > "$TMP/uidir/log"
+    # shellcheck disable=SC2034,SC2317,SC2329  # used by ui_end
+    ( stty() { :; }; OSNOVA_ROOT="$TMP/nowhere" UI=1 UI_DIR="$TMP/uidir" UI_PAINTER="" RED='' YELLOW='' NC=''; exec 3>&1 5</dev/null; ui_end 2>&1 ) | sed $'s/\x1b\\[[?0-9;:]*[a-zA-Z]//g'
+}
+eq "$(end_with 'x\nError: first line,\nError: second line.\nThe disk has NOT been erased.\n' | grep -v osnova.log | paste -sd'|' -)" "Error: first line,|Error: second line.|The disk has NOT been erased." "an error is shown whole"
+yes_ grep -q 'stopped unexpectedly' <<<"$(end_with 'mount: something odd\n')"
+yes_ grep -q 'something odd' <<<"$(end_with 'mount: something odd\n')"
+eq "$(end_with 'a\nAborted. The disk has NOT been erased.\n')" "Aborted. The disk has NOT been erased." "a cancelled run says only that"
+no_ test -e "$TMP/uidir"
+TERM=xterm-256color ui_test 28 96 '' 'ui_colours; ui_new; ui_draw a b c'
+yes_ grep -qF $'\e]4;25;rgb:' "$TMP/screen"
+yes_ grep -qF "48:2::${UI_SKY[0]}:${UI_SKY[1]}:${UI_SKY[2]}m" "$TMP/screen"   # the first row
+yes_ grep -qF "48:2::${UI_SKY[3]}:${UI_SKY[4]}:${UI_SKY[5]}m" "$TMP/screen"   # and the last
+no_  grep -q $'[\001-\006\016-\021]' "$TMP/screen"
+TERM=linux ui_test 28 96 '' 'ui_colours; ui_new; ui_draw a b c'
+no_  grep -qE '48:|48;5|]4;' "$TMP/screen"
+yes_ grep -qF $'\e]104;25\a' <<<"$(UE_DEEP=x end_with 'Error: x\n')"   # and back at the end
 
 # --- Version and changelog ----------------------------------------------------
 V="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$SCRIPT")"

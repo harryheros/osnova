@@ -2,6 +2,29 @@
 
 Releases, newest first.
 
+## 2.4.0 (2026-12-26)
+
+- **A full-screen interface**: steps, a progress bar and the download speed, on
+  a phone, a desktop terminal or a provider's console. It is still one Bash
+  script and installs nothing for it.
+- **`yes` is still all it takes.** One screen shows the system, the network
+  settings, the password and every disk, with the one to be erased marked.
+  Typing `s` there opens the settings (system, disk, SSH port, DNS servers,
+  password) for those who want to change something without starting over.
+- **Preparing and installing are told apart.** Debian is installed after the
+  restart, when SSH is off. The last screen says that the installation starts
+  after the restart and not to reset the server, and shows a generated password
+  once more; it stays on the display when the connection ends.
+- When a run stops early, the error is shown on the ordinary terminal and the
+  full output is kept in `/var/log/osnova.log`.
+- Without a terminal, with `--force` or the new `--plain`, on a small screen
+  or with Bash 4 (RHEL 8 and older), OsNova is the text program it was.
+- The generated password has letters and digits only, without those that look
+  alike (0 O 1 l I). It is easier to read and to type on a phone.
+- Changed configuration files are kept when OsNova's tools are installed,
+  instead of asking.
+- 257 offline checks.
+
 ## 2.3.6 (2026-12-26)
 
 - **The default DNS servers are `1.1.1.1 1.0.0.1`** (they were
