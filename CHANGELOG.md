@@ -2,6 +2,33 @@
 
 Releases, newest first.
 
+## 2.4.1 (2026-12-28)
+
+- **A cloned virtual machine has a network.** The new system's network settings
+  were tied to the network card's MAC address. A clone gets another one, so it
+  started without an address. The settings now also apply by the card's name
+  (`ens18`). The MAC address still comes first, so nothing changes on servers
+  with several cards. A clone starts with the same IP address as the original:
+  change it before running both.
+- **A MAC address set by the old system is no longer used.** It is gone after
+  the reinstallation, and the new system had no network. The card's own address
+  is used now.
+- **Debian: the installer never takes the only disk it can see for the right
+  one.** If the chosen disk did not show up after the restart, for want of a
+  driver, and one other disk did, that one was erased. This is now only done on
+  a server that had a single disk before, and only if its size is the same.
+  Otherwise nothing is erased and the present system starts again.
+- **Debian: LVM is removed from the chosen disk only.** Names were compared by
+  their beginning: with `nvme0n1` chosen, LVM on `nvme0n10` went, too.
+- **The confirmation always shows the disk that will be erased.** On a low
+  window, or with many disks or warnings, the top of the text was cut off: the
+  system, the disk and the generated password could be missing while `yes` was
+  accepted. What matters less now gives way, warnings that do not fit are shown
+  first, and `yes` counts only when everything is on the screen.
+- A disk whose start cannot be read is refused instead of being given the
+  checksum of an empty file.
+- 522 offline checks.
+
 ## 2.4.0 (2026-12-27)
 
 - **A full-screen interface**: steps, a progress bar and the download speed, on

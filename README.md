@@ -2,7 +2,7 @@
 
 > Deterministic OS reinstallation for VPS and bare-metal servers.
 
-[![Version](https://img.shields.io/badge/version-v2.4.0-blue.svg)](https://github.com/harryheros/osnova/releases)
+[![Version](https://img.shields.io/badge/version-v2.4.1-blue.svg)](https://github.com/harryheros/osnova/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](#license)
 [![CI](https://github.com/harryheros/osnova/actions/workflows/ci.yml/badge.svg)](https://github.com/harryheros/osnova/actions/workflows/ci.yml)
 [![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey.svg)](#quick-start)
@@ -17,7 +17,7 @@ Use only on systems you own or are authorized to manage.
 ![OsNova's only question: the system, the network, the disks, and yes to start](docs/images/confirm.png)
 
 > [!WARNING]
-> OsNova **erases the target disk**. All data on it is permanently destroyed. The target is the disk holding the running root filesystem; every disk is listed, with the target marked, before you confirm. Ctrl+C at any point before the disk is written stops OsNova; during the final countdown it also puts GRUB back as it was. Once the write has started it runs to its end, even if the SSH connection drops.
+> OsNova **erases the target disk**. All data on it is permanently destroyed. The target is the disk holding the running root filesystem; it is always shown before you confirm, next to the disks that are kept. Ctrl+C at any point before the disk is written stops OsNova; during the final countdown it also puts GRUB back as it was. Once the write has started it runs to its end, even if the SSH connection drops.
 
 ## Quick start
 
@@ -87,7 +87,7 @@ Works from Debian, Ubuntu and RHEL-family hosts (CentOS, Rocky, Alma), on BIOS a
 Both paths:
 
 - Reuse the current static IPv4, and IPv6 when it works; broken IPv6 is disabled instead of hanging the install.
-- Bind the network configuration to the NIC's MAC address, safe on multi-NIC hosts.
+- Bind the network configuration to the NIC's MAC address, safe on multi-NIC hosts, and to its name when the address has changed, as in a cloned virtual machine.
 - Route the gateway on-link when it lies outside the subnet (e.g. /32, /128).
 - Enable root SSH login with password, and FQ + BBR.
 - Check free space, disk size and memory before asking for confirmation.

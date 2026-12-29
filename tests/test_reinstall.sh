@@ -121,6 +121,7 @@ mkdisk() {   # NAME SIZE CONTENT
 }
 mkdisk sda 100 system; mkdisk sdb 100 data; mkdisk loop0 100 system; mkdisk sdc 0 system
 find_disk() { OSNOVA_SYS_BLOCK="$FS" OSNOVA_DEV="$FD" sh "$TMP/find.sh"; }
+export OSNOVA_SYS_BLOCK="$FS" OSNOVA_DEV="$FD"   # what write_find_target_disk notes down
 write_find_target_disk "$TMP/find.sh" "$(disk_fingerprint "$FD/sda")" sda
 eq "$(find_disk)" "$FD/sda" "same names"
 mkdisk sda 100 data; mkdisk sdb 100 system
@@ -130,12 +131,51 @@ eq "$(find_disk)" "$FD/sda" "two alike (cloned RAID members): the one with the s
 mkdisk sda 100 data; mkdisk sdb 100 other
 eq "$(find_disk; echo $?)" 1 "no match among several disks: none is erased"
 rm -rf "$FS/sdb"
-eq "$(find_disk)" "$FD/sda" "a single disk is taken as it is"
+eq "$(find_disk; echo $?)" 1 "of two disks only the wrong one is left: it is not erased"
+mkdisk sda 100 system
+eq "$(find_disk)" "$FD/sda" "and the right one is found alone, too"
+mkdisk sda 200 system
+eq "$(find_disk; echo $?)" 1 "the same start on a disk of another size is another disk"
+# A server that had one disk has nothing to confuse, as long as it is that size.
+mkdisk sda 100 system
+write_find_target_disk "$TMP/find.sh" "$(disk_fingerprint "$FD/sda")" sda
+mkdisk sda 100 changed
+eq "$(find_disk)" "$FD/sda" "the only disk there ever was is taken as it is"
+mkdisk sda 500 changed
+eq "$(find_disk; echo $?)" 1 "unless it has another size"
+mkdisk sda 100 changed; mkdisk sdb 100 other
+eq "$(find_disk; echo $?)" 1 "or is not alone any more"
+unset OSNOVA_SYS_BLOCK OSNOVA_DEV
+# A disk that cannot be read, or not in full, has no fingerprint; until 2.4.0
+# it got that of an empty file, like every other such disk.
+eq "$(disk_fingerprint "$TMP/no-such-disk"; echo $?)" 1 "no fingerprint of a disk that cannot be read"
+head -c 9000 /dev/zero > "$TMP/short"
+eq "$(disk_fingerprint "$TMP/short"; echo $?)" 1 "nor of half its start"
+rm -f "$FD/sda"; mkdir "$FD/sda"; rm -rf "$FS/sdb"   # there, but every read fails
+eq "$(find_disk; echo $?)" 1 "the installer does not take an unreadable disk"
+rmdir "$FD/sda"
+# LVM is removed from the target disk only. The name of one disk can be the
+# beginning of another's.
+for x in nvme0n1/nvme0n1p2 nvme0n10/nvme0n10p2 sda/sda3 sdaa/sdaa1 'cciss!c0d0/cciss!c0d0p2'; do mkdir -p "$FS/$x"; done
+write_pv_on_disk "$TMP/pv.sh"
+pv_on() { OSNOVA_SYS_BLOCK="$FS" sh "$TMP/pv.sh" "$1" "$2"; }
+yes_ pv_on /dev/nvme0n1 /dev/nvme0n1p2
+no_  pv_on /dev/nvme0n1 /dev/nvme0n10p2
+no_  pv_on /dev/nvme0n1 /dev/nvme0n10
+yes_ pv_on /dev/sda /dev/sda3
+yes_ pv_on /dev/sda /dev/sda          # LVM on the whole disk
+no_  pv_on /dev/sda /dev/sdaa1
+no_  pv_on /dev/sda /dev/mapper/vg-lv
+no_  pv_on /dev/sda ''
+yes_ pv_on /dev/cciss/c0d0 /dev/cciss/c0d0p2
 PRESEED="$(sed -n '/^install_debian() {/,/^}/p' "$SCRIPT")"
 no_ grep -qE 'partman-auto/disk string|bootdev string' <<<"$PRESEED"   # no disk by name
 case "$PRESEED" in *'if ! disk="\$(sh /find-target-disk.sh)"; then'*reboot*'fi;'*'debconf-set partman-auto/disk'*'debconf-set grub-installer/bootdev'*) ok ;;
     *) fail "the installer does not look for the disk" ;; esac
 case "$PRESEED" in *'!= "$REAL_DISK" ]; then'*) ok ;; *) fail "the search is not tried before the reboot" ;; esac
+no_  grep -q 'pvs .*| *grep' <<<"$PRESEED"
+yes_ grep -qF 'sh /pv-on-disk.sh "\$disk" "\$v" && pvremove -ff -y "\$v"' <<<"$PRESEED"
+yes_ grep -qF 'write_pv_on_disk ./pv-on-disk.sh' <<<"$PRESEED"
 # Every DNS server reaches the installed Debian, not only the installer's first.
 sed -n '/^if \[ ! -L \/etc\/resolv.conf \]; then$/,/^fi$/p' <<<"$PRESEED" > "$TMP/resolv.part"
 { echo "cat <<PART"; sed "s#/etc/resolv.conf#$TMP/resolv.conf#g" "$TMP/resolv.part"; echo PART; } > "$TMP/resolv.gen"
@@ -144,6 +184,76 @@ DNS_SERVERS="192.0.2.53 2001:db8::53" bash "$TMP/resolv.gen" | sh
 eq "$(tr '\n' '|' < "$TMP/resolv.conf")" "search localdomain|nameserver 192.0.2.53|nameserver 2001:db8::53|" "all DNS servers in resolv.conf"
 yes_ grep -q 'force-efi-extra-removable boolean true' <<<"$PRESEED"
 yes_ grep -q 'BOOTIF=01-${NIC_MAC//:/-}' <<<"$PRESEED"
+
+# --- Network configuration of the new system -----------------------------------
+# It is tied to the network card's MAC address. A copied or restored virtual
+# machine has another one, so the card's name counts as well.
+SN="$TMP/net"; nic() {   # NAME MAC [virtual]
+    mkdir -p "$SN/$1"; echo "$2" > "$SN/$1/address"; [ -n "${3:-}" ] || mkdir -p "$SN/$1/device"
+}
+nic_env() {   # PERMANENT-MAC UDEV-LINES COMMAND...
+    ( # shellcheck disable=SC2030
+      export OSNOVA_SYS_NET="$SN" P="$1" U="$2"; shift 2
+      # shellcheck disable=SC2317,SC2329
+      ip() { [ -z "$P" ] || echo "2: x: <UP> link/ether 02:00:00:00:00:01 brd ff:ff:ff:ff:ff:ff permaddr $P"; }
+      # shellcheck disable=SC2317,SC2329
+      ethtool() { return 1; }
+      # shellcheck disable=SC2317,SC2329
+      udevadm() { printf '%b' "$U"; }
+      "$@" )
+}
+SLOT='ID_NET_NAME_MAC=enx020000000001\nID_NET_NAME_PATH=enp0s18\nID_NET_NAME_SLOT=ens18\n'
+nic ens18 02:00:00:00:00:01; nic lo 00:00:00:00:00:00 virtual; nic docker0 02:42:00:00:00:01 virtual
+eq "$(nic_env '' '' detect_nic_mac ens18)" 02:00:00:00:00:01 "the card's MAC address"
+eq "$(nic_env bc:24:11:01:02:03 '' detect_nic_mac ens18)" bc:24:11:01:02:03 "a changed MAC address does not survive the reinstallation: the card's own counts"
+eq "$(nic_env 00:00:00:00:00:00 '' detect_nic_mac ens18)" 02:00:00:00:00:01 "a card without one of its own"
+eq "$(nic_env '' "$SLOT" new_nic_names ens18)" "ens18 enp0s18" "names, the likeliest first"
+nic eth0 02:00:00:00:00:02; rm -rf "$SN/ens18"
+eq "$(nic_env '' "$SLOT" new_nic_names eth0)" "ens18 enp0s18 eth0" "eth0 now, ens18 in the new system"
+eq "$(nic_env '' '' new_nic_names eth0)" eth0 "the only card is eth0 again (Xen, Hyper-V)"
+nic eth1 02:00:00:00:00:03
+eq "$(nic_env '' '' new_nic_names eth0)" "" "with several cards eth0 can become another one"
+eq "$(nic_env '' "$SLOT" new_nic_names eth0)" "ens18 enp0s18" "the other names stay"
+mkdir -p "$SN/br0/brif/eth0"; echo 02:00:00:00:00:02 > "$SN/br0/address"
+eq "$(nic_env '' "$SLOT" detect_nic_mac br0) $(nic_env '' "$SLOT" new_nic_names br0)" "02:00:00:00:00:02 ens18 enp0s18" "a bridge: its physical card"
+nic tun0 '' virtual
+eq "$(nic_env '' "$SLOT" new_nic_names tun0)" "" "no physical card, no name"
+
+# The files that Debian gets, written by the script's own lines.
+NETSEC="$(sed -n '/^    # --- systemd-networkd configuration for the installed system ---$/,/^    # --- end of systemd-networkd configuration ---$/p' "$SCRIPT")"
+netfiles() {   # NIC_MAC NIC_NAMES
+    rm -rf "$TMP/nd"; mkdir -p "$TMP/nd"
+    ( NIC_MAC="$1" NIC_NAMES="$2" V_IP=192.0.2.5 V_PREFIX=24 V_GATEWAY=192.0.2.1 V_ONLINK4=0 V_ONLINK6=0 IPV6_USABLE=1 V_IP6="" V_PREFIX6="" V_GATEWAY6="" DNS_SERVERS="1.1.1.1 1.0.0.1"
+      eval "$NETSEC"; printf '%s\n' "$NETWORKD_INSTALL" | sed "s#/etc/systemd/network#$TMP/nd#g" | sh )
+}
+yes_ test -n "$NETSEC"
+netfiles bc:24:11:01:02:03 "ens18 enp0s18"
+eq "$(cd "$TMP/nd" && echo *)" "10-static.network 11-static-by-name.network" "one file for the MAC address, one for the name"
+eq "$(sed -n 2p "$TMP/nd/10-static.network")" "MACAddress=bc:24:11:01:02:03" "the MAC address comes first"
+eq "$(sed '/^#/d' "$TMP/nd/11-static-by-name.network" | sed -n 2p)" "Name=ens18 enp0s18" "then the name"
+eq "$(sed '/^#/d; 1,/^$/d' "$TMP/nd/11-static-by-name.network")" "$(sed '/^#/d; 1,/^$/d' "$TMP/nd/10-static.network")" "with the same settings"
+yes_ grep -qx 'Address=192.0.2.5/24' "$TMP/nd/11-static-by-name.network"
+netfiles bc:24:11:01:02:03 ""
+eq "$(cd "$TMP/nd" && echo *)" "10-static.network" "no name, no second file"
+netfiles "" ""
+eq "$(sed -n 2p "$TMP/nd/10-static.network")" "Type=ether" "no MAC address: every Ethernet card, as before"
+
+# Ubuntu: the same in one netplan file.
+NPSEC="$(sed -n '/^    # 8\. Static netplan\./,/^    chmod 600 .*99-static-ip.yaml"$/p' "$SCRIPT")"
+npfile() {   # NIC_MAC NIC_NAMES
+    rm -rf "$TMP/np"; mkdir -p "$TMP/np/etc/netplan"
+    # shellcheck disable=SC2034  # used by the evaluated lines
+    ( ROOT_MNT="$TMP/np" NIC_MAC="$1" NIC_NAMES="$2" V_IP=192.0.2.5 V_PREFIX=24 V_GATEWAY=192.0.2.1 V_ONLINK4=0 V_ONLINK6=0 IPV6_USABLE=1 V_IP6="" V_PREFIX6="" V_GATEWAY6="" DNS_SERVERS="1.1.1.1 1.0.0.1"
+      eval "np() { $NPSEC
+      }"; np )
+    cat "$TMP/np/etc/netplan/99-static-ip.yaml"
+}
+NP="$(npfile bc:24:11:01:02:03 "ens18 enp0s18")"
+eq "$(grep -A1 'match:' <<<"$NP" | grep -E 'macaddress|name' | xargs)" "macaddress: bc:24:11:01:02:03 name: ens18" "netplan: by MAC address, then by name"
+eq "$(grep -c 'addresses: \["192.0.2.5/24"\]' <<<"$NP")" 2 "netplan: the same address for both"
+eq "$(grep -o 'routes: .*' <<<"$NP" | paste -sd'|' -)" 'routes: [{to: default, via: "192.0.2.1"}]|routes: [{to: default, metric: 100, via: "192.0.2.1"}]' "netplan: no two default routes alike"
+eq "$(npfile bc:24:11:01:02:03 "" | grep -c 'match:')" 1 "netplan: no name, no second entry"
+eq "$(npfile "" "" | grep -A1 'match:' | tail -n1 | xargs)" 'name: e*' "netplan: no MAC address, as before"
 
 # --- Writing the image --------------------------------------------------------
 # write_image uses direct I/O, and falls back to a buffered write when the
@@ -563,6 +673,35 @@ eq "$(screen | grep -E 'vd[ab]  ' | tr -d '!' | xargs)" "vda 40G All data will b
 ui_test 20 46 'yes\n' 'ui_confirm'
 yes_ grep -qE 'vda +40G +will be erased ' <<<"$(screen)"   # whole on the narrowest screen, too
 eq "$(screen | grep -B1 '> yes_' | head -n1 | tr -d '! ')" "" "room above the field there, too"
+# What must be read before "yes" is on the screen whenever "yes" is accepted,
+# however low the window is and however much there is to say. Until 2.4.0 the
+# top of the text was cut off, the disk to be erased with it.
+MANY='list_disks() { echo "vda 40G"; for d in vdb vdc vdd vde vdf vdg vdh vdi vdj vdk vdl; do echo "$d 200G QEMU"; done; }; V_IP6=2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff V_PREFIX6=64 DNS_SERVERS="2001:db8:aaaa:bbbb::1 1.1.1.1 1.0.0.1";'
+WARN='NOTES=("Warning: eth0 is not a physical NIC; the new system will configure every Ethernet NIC." "Warning: only 480 MB RAM. Below ~512 MB the Debian installer runs in low-memory mode and may stop at prompts. Ubuntu (-u) avoids the installer." "Note: Debian 11 reached end of life on 2026-08-31 (no more security updates).");'
+essential() {   # DESCRIPTION
+    local t scr; scr="$(screen)"
+    for t in 'Debian 13 (trixie)' Secret123 'yes_'; do yes_ grep -qF "$t" <<<"$scr"; done
+    if grep -qE 'vda +40G +(will be erased|All data will be erased)' <<<"$scr"; then ok; else fail "$1: the disk to be erased is not on the screen"; fi
+}
+for size in "20 46" "20 80" "22 46" "24 80" "28 96"; do for term in linux xterm-256color; do
+    # shellcheck disable=SC2086  # rows and columns
+    for what in "" "$MANY" "$WARN" "$MANY $WARN"; do
+        TERM=$term ui_test $size '\n\n\nyes\n' "ui_colours; $what ui_confirm; echo rc=\$?" > "$TMP/ui.out"
+        eq "$(cat "$TMP/ui.out")" "rc=0" "confirmed ($size, $term)"
+        essential "$size, $term${what:+, much to say}"
+    done
+done; done
+TERM=linux ui_test 20 46 'yes\n' "$MANY ui_confirm"
+yes_ grep -qE '11 other disks +Will be kept' <<<"$(screen)"
+TERM=linux ui_test 50 96 'yes\n' "$MANY ui_confirm"
+eq "$(screen | grep -c 'Will be kept')" 11 "every disk by name where there is room"
+# Warnings that do not fit come first, on a screen of their own.
+OUT="$(TERM=linux ui_test 20 46 '' "$WARN ui_confirm"; screen)"
+yes_ grep -q 'not a physical NIC' <<<"$OUT"; no_ grep -q 'Type yes' <<<"$OUT"
+# A window made smaller while the question is open: "yes" does not count.
+SHRINK='ui_size() { if [ "$UI_ROWS" != "$NOWROWS" ]; then UI_ROWS=$NOWROWS UI_SHOWN=(); return 0; fi; return 1; }; NOWROWS=28; ui_flush_keys() { NOWROWS=${LATER:-9}; ui_size; };'
+eq "$(ui_test 28 96 'yes\n' "$SHRINK ui_confirm; echo rc=\$?")" "" "not confirmed on a screen that cannot show the disk"
+eq "$(ui_test 28 96 'yes\n' "$SHRINK LATER=20; ui_confirm; echo rc=\$?")" "rc=0" "but on one that can"
 eq "$(ui_test 28 96 'set\n' 'ui_confirm; echo "rc=$?"')" "rc=1" "set: the settings"
 eq "$(ui_test 28 96 's\nset\n' 'ui_confirm; echo "rc=$?"' | xargs)" "rc=1" "only the whole word"
 yes_ grep -q 'Not started' <<<"$(ui_test 28 96 's\n' 'ui_confirm'; screen)"

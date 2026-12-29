@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Project: OsNova - System Deployment & Reinstallation Engine
-# Version: 2.4.0
+# Version: 2.4.1
 # Description: BIOS + UEFI compatible automated network installer
 #              for Debian and Ubuntu systems on VPS and bare-metal servers.
 #
@@ -23,7 +23,7 @@ OS_TYPE="debian"
 RELEASE=""
 SSH_PORT="22"
 ROOT_PASS=""
-VERSION="2.4.0"
+VERSION="2.4.1"
 TARGET_DISK=""
 PASSWORD_WAS_GENERATED=0
 DEFAULT_DNS="1.1.1.1 1.0.0.1"
@@ -206,15 +206,21 @@ detect_root_disk() {
 # header and entries), as a checksum. The installer's kernel may number the
 # disks differently, so /dev/sda there can be another disk than /dev/sda
 # here; find_target_disk, below, looks for this content instead of the name.
+# Fails if that part cannot be read in full: what could be read, or nothing at
+# all, would have a checksum too.
 disk_fingerprint() {   # DISK
+    [ "$(dd if="$1" bs=512 count=34 2>/dev/null | wc -c)" -eq 17408 ] || return 1
     dd if="$1" bs=512 count=34 2>/dev/null | sha256sum | cut -d' ' -f1
 }
 
 # Runs inside the Debian installer (busybox sh): prints the disk whose start
-# matches; of several alike (cloned RAID members), the one with the same name.
-# A single disk leaves nothing to confuse and is taken as it is. Otherwise it
-# fails, and the caller erases nothing.
+# and size match; of several alike (cloned RAID members), the one with the same
+# name. The only disk of a server that never had another leaves nothing to
+# confuse and is taken by its size. Otherwise it fails, and the caller erases
+# nothing: when the installer has no driver for the target disk, the disk it
+# does see is one to keep.
 write_find_target_disk() {   # FILE FINGERPRINT NAME
+    local size
     cat > "$1" <<'FINDEOF'
 #!/bin/sh
 SYS="${OSNOVA_SYS_BLOCK:-/sys/block}" DEV="${OSNOVA_DEV:-/dev}"
@@ -222,40 +228,92 @@ disks=0 matches=0 only="" match="" same=""
 for d in "$SYS"/*; do
     n="${d##*/}"
     case "$n" in loop*|ram*|zram*|sr*|fd*|dm-*|md*|nbd*) continue ;; esac
-    [ "$(cat "$d/size" 2>/dev/null)" -gt 0 ] 2>/dev/null || continue
+    size="$(cat "$d/size" 2>/dev/null)"
+    [ "$size" -gt 0 ] 2>/dev/null || continue
     f="$DEV/$(echo "$n" | tr '!' '/')"
     [ -e "$f" ] || continue
-    disks=$((disks + 1)); only="$f"
+    disks=$((disks + 1))
+    [ "$size" = "@SIZE@" ] || continue
+    [ "$(dd if="$f" bs=512 count=34 2>/dev/null | wc -c)" -eq 17408 ] || continue
+    only="$f"
     if [ "$(dd if="$f" bs=512 count=34 2>/dev/null | sha256sum | cut -d' ' -f1)" = "@FINGERPRINT@" ]; then
         matches=$((matches + 1)); match="$f"
         [ "$n" = "@NAME@" ] && same="$f"
     fi
 done
+if [ "${1:-}" = count ]; then echo "$disks"; exit 0; fi
 if [ "$matches" -eq 1 ]; then echo "$match"; exit 0; fi
 if [ -n "$same" ]; then echo "$same"; exit 0; fi
-if [ "$disks" -eq 1 ]; then echo "$only"; exit 0; fi
+if [ "@DISKS@" = 1 ] && [ "$disks" -eq 1 ] && [ -n "$only" ]; then echo "$only"; exit 0; fi
 exit 1
 FINDEOF
-    sed -i -e "s/@FINGERPRINT@/$2/" -e "s/@NAME@/$3/" "$1"
+    size="$(cat "${OSNOVA_SYS_BLOCK:-/sys/block}/$3/size" 2>/dev/null || true)"
+    sed -i -e "s/@FINGERPRINT@/$2/" -e "s/@NAME@/$3/" -e "s/@SIZE@/$size/" "$1"
+    sed -i "s/@DISKS@/$(sh "$1" count)/" "$1"
+}
+
+# Runs inside the Debian installer: is this LVM volume on this disk? The
+# kernel lists a disk's partitions below it. Comparing the names is not enough:
+# /dev/nvme0n10p2 starts with /dev/nvme0n1, too.
+write_pv_on_disk() {   # FILE
+    cat > "$1" <<'PVEOF'
+#!/bin/sh
+# DISK VOLUME
+name() { echo "${1#/dev/}" | tr '/' '!'; }
+d="$(name "$1")" v="$(name "$2")"
+[ -n "$d" ] && [ -n "$v" ] || exit 1
+[ "$v" = "$d" ] || [ -e "${OSNOVA_SYS_BLOCK:-/sys/block}/$d/$v" ]
+PVEOF
+}
+
+# The network card behind an interface: itself, or for a bridge or bond the
+# first physical member.
+physical_nic() {   # IFACE
+    local net="${OSNOVA_SYS_NET:-/sys/class/net}" m
+    if [ -e "$net/$1/device" ]; then echo "$1"; return 0; fi
+    for m in "$net/$1"/brif/* "$net/$1"/lower_*; do
+        [ -e "$m" ] || continue
+        m="${m##*/}"; m="${m#lower_}"
+        if [ -e "$net/$m/device" ]; then echo "$m"; return 0; fi
+    done
+    return 1
 }
 
 # MAC address to match the NIC in the new system. The installed system may
 # name the interface differently (eth0 vs ens3), so v2.2 matched every
 # Ethernet NIC instead — giving ALL NICs the same static IP on multi-NIC
-# hosts. For bridges/bonds, use the first physical member's MAC.
+# hosts. It is the card's own address: one that the present system has set is
+# gone after the reinstallation.
 detect_nic_mac() {   # IFACE
-    local ifc="$1" m
-    if [ -e "/sys/class/net/$ifc/device" ]; then
-        cat "/sys/class/net/$ifc/address"; return 0
-    fi
-    for m in /sys/class/net/"$ifc"/brif/* /sys/class/net/"$ifc"/lower_*; do
-        [ -e "$m" ] || continue
-        m="$(basename "$m")"; m="${m#lower_}"
-        if [ -e "/sys/class/net/$m/device" ]; then
-            cat "/sys/class/net/$m/address"; return 0
-        fi
+    local card mac
+    card="$(physical_nic "$1")" || return 1
+    mac="$(ip -o link show dev "$card" 2>/dev/null | sed -n 's/.* permaddr \([0-9a-f:]\{17\}\).*/\1/p' || true)"
+    [ -n "$mac" ] || mac="$(ethtool -P "$card" 2>/dev/null | sed -n 's/^Permanent address: \([0-9a-f:]\{17\}\)$/\1/p' || true)"
+    case "$mac" in
+        ""|00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) cat "${OSNOVA_SYS_NET:-/sys/class/net}/$card/address" ;;
+        *) echo "$mac" ;;
+    esac
+}
+
+# The names the new system may give that card, the likeliest first. A copied
+# or restored virtual machine gets a new MAC address, but its card stays in
+# the same place and so keeps its name. eth0 is no such place: with several
+# cards it can be another one next time.
+new_nic_names() {   # IFACE
+    local net="${OSNOVA_SYS_NET:-/sys/class/net}" card props n names="" cards=0
+    card="$(physical_nic "$1")" || return 0
+    props="$(udevadm info -q property -p "$net/$card" 2>/dev/null || true)"
+    for n in "$net"/*; do [ ! -e "$n/device" ] || cards=$((cards + 1)); done
+    case "$card" in eth*) [ "$cards" -eq 1 ] || card="" ;; esac
+    for n in ONBOARD SLOT PATH; do
+        names="$names $(sed -n "s/^ID_NET_NAME_$n=//p" <<<"$props")"
     done
-    return 1
+    props="$names $card" names=""
+    for n in $props; do
+        [[ "$n" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || continue
+        case " $names " in *" $n "*) ;; *) names="${names:+$names }$n" ;; esac
+    done
+    echo "$names"
 }
 
 # Write an image over the whole disk. The source must not be read from the
@@ -649,21 +707,30 @@ ui_size() {   # sets UI_ROWS and UI_COLS
     return 1
 }
 
+UI_CUT=0   # 1 when the screen drawn last had no room for all of its lines
+ui_room() { if [ -n "$UE_TILE" ]; then REPLY=$((UI_ROWS - 6)); else REPLY=$((UI_ROWS - 5)); fi; }
+ui_fits() {   # LINES: do they fit below those in UI_BODY? Blank lines give way.
+    local l n="$1"
+    for l in "${UI_BODY[@]}"; do [ -z "$l" ] || n=$((n + 1)); done
+    ui_room; [ "$n" -le "$REPLY" ]
+}
+
 ui_draw() {   # PART TITLE FOOTER: header, window with UI_BODY, footer
     local part="$1" title="$2" footer="$3" w left right top room i r n l out="" pad edge all in gap=" " ground="" high=0 last
     local -a b=() rows=()
     ui_width; w=$REPLY; n=$((UI_COLS - w))
     if [ -n "$UE_TILE" ]; then
         if [ "$n" -ge 12 ]; then ground=" "; elif [ "$n" -lt 8 ]; then gap=""; fi
-        all=$((w + 6 + 2 * (${#gap} + ${#ground}))) room=$((UI_ROWS - 6))
+        all=$((w + 6 + 2 * (${#gap} + ${#ground})))
     else
-        all=$((w + 4)) room=$((UI_ROWS - 5))
+        all=$((w + 4))
     fi
+    ui_room; room=$REPLY UI_CUT=0
     b=("" "${UI_BODY[@]}" "")
     n=$((${#b[@]} - room))
     if [ "$n" -gt 0 ]; then   # a low screen: fewer blank lines, the upper ones first, then the end of it
         b=(); for l in "" "${UI_BODY[@]}" ""; do if [ -z "$l" ] && [ "$n" -gt 0 ]; then n=$((n - 1)); else b+=("$l"); fi; done
-        [ "$n" -le 0 ] || b=("${b[@]:n}")
+        [ "$n" -le 0 ] || { b=("${b[@]:n}"); UI_CUT=1; }
     fi
     n=$((${#b[@]} + 2))   # rows of the window
     if [ -n "$UE_TILE" ]; then
@@ -1167,31 +1234,66 @@ ui_settings() {
     done
 }
 
-# The one screen everybody sees: what will happen, and "yes" to start, as ever.
-ui_confirm() {   # 1: the settings are to be changed
-    local n s m hint="" p erased
-    while :; do
-        ui_new
-        ui_width; erased="All data will be erased"
-        [ "$REPLY" -ge $((19 + ${#erased})) ] || erased="will be erased"
-        ui_kv System "$DISPLAY_NAME"
+# The lines of the confirmation. LESS leaves out what can be read elsewhere:
+# 1: the names of the disks that are kept, 2: the warnings, 3: the network
+# settings. The system, the disk that is erased and a generated password stay.
+ui_confirm_body() {   # LESS HINT
+    local n s m p erased others=0
+    ui_new
+    ui_width; erased="All data will be erased"
+    [ "$REPLY" -ge $((19 + ${#erased})) ] || erased="will be erased"
+    ui_kv System "$DISPLAY_NAME"
+    if [ "$1" -lt 3 ]; then
         ui_kv IPv4 "$V_IP/$V_PREFIX"
         [ -z "$V_IP6" ] || ui_kv IPv6 "$V_IP6/$V_PREFIX6"
         ui_kv "SSH port" "$SSH_PORT"
         ui_kv DNS "$DNS_SERVERS"
-        ui_password_line
-        ui_rule
-        while read -r n s m; do
-            printf -v p '%-10s %-6s' "$n" "$s"
-            if [ "/dev/$n" = "$REAL_DISK" ]; then ui_line "$SR$p $erased"; else ui_line "$SK$p Will be kept"; fi
-        done < <(list_disks)
-        [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || { ui_rule; ui_text "Save this password. You need it to log in."; }
-        if [ "${#NOTES[@]}" -gt 0 ]; then ui_rule; for p in "${NOTES[@]}"; do ui_text "$p"; done; fi
-        ui_rule
-        ui_text "${hint:-Type ${SR}yes$S0 to install, or ${SR}set$S0 for settings.}"
+    fi
+    ui_password_line
+    ui_rule
+    while read -r n s m; do
+        printf -v p '%-10s %-6s' "$n" "$s"
+        if [ "/dev/$n" = "$REAL_DISK" ]; then ui_line "$SR$p $erased"
+        elif [ "$1" -lt 1 ]; then ui_line "$SK$p Will be kept"
+        else others=$((others + 1)); fi
+    done < <(list_disks)
+    if [ "$others" -eq 1 ]; then ui_line "${SK}1 other disk      Will be kept"
+    elif [ "$others" -gt 1 ]; then printf -v p '%-17s' "$others other disks"; ui_line "$SK$p Will be kept"; fi
+    [ "$PASSWORD_WAS_GENERATED" -eq 0 ] || { ui_rule; ui_text "Save this password. You need it to log in."; }
+    if [ "$1" -lt 2 ] && [ "${#NOTES[@]}" -gt 0 ]; then ui_rule; for p in "${NOTES[@]}"; do ui_text "$p"; done; fi
+    ui_rule
+    ui_text "${2:-Type ${SR}yes$S0 to install, or ${SR}set$S0 for settings.}"
+}
+
+# Warnings that do not fit on the confirmation, before it: one at a time, for
+# the lowest of screens.
+ui_notes() {
+    local p
+    for p in "${NOTES[@]}"; do
+        ui_flush_keys
+        while :; do
+            ui_new; ui_text "$p"
+            ui_draw "Confirm" "Please note" "Enter: go on    Ctrl+C: cancel"
+            ui_key
+            case "$REPLY" in enter) break ;; esac
+        done
+    done
+}
+
+# The one screen everybody sees: what will happen, and "yes" to start, as ever.
+# "yes" counts only when the disk to be erased was on the screen.
+ui_confirm() {   # 1: the settings are to be changed
+    local hint="" less told=0
+    while :; do
+        for less in 0 1 2 3; do
+            ui_confirm_body "$less" "$hint"
+            if ui_fits 1; then break; fi
+        done
+        if [ "$less" -ge 2 ] && [ "$told" = 0 ] && [ "${#NOTES[@]}" -gt 0 ]; then told=1; ui_notes; continue; fi
         ui_input "Confirm" "Reinstall this server" "Enter: confirm    Ctrl+C: cancel" ">" "" || { hint=""; continue; }
         case "$REPLY" in
-            yes)      return 0 ;;
+            yes)      [ "$UI_CUT" = 1 ] || return 0
+                      hint="Not started: not everything was on the screen. Look again, then type ${SR}yes$S0." ;;
             set)      return 1 ;;
             n|no|q)   say_not_touched; exit 0 ;;
             *)        hint="Not started. Type ${SR}yes$S0 to install, or ${SR}set$S0 for settings." ;;
@@ -1688,6 +1790,7 @@ V_ONLINK4=0
 gateway4_needs_onlink "$V_IP" "$V_PREFIX" "$V_GATEWAY" && V_ONLINK4=1
 
 NIC_MAC="$(detect_nic_mac "$INTERFACE" || true)"
+NIC_NAMES="$(new_nic_names "$INTERFACE" || true)"
 if [ -z "$NIC_MAC" ]; then
     notice "Warning: ${INTERFACE} is not a physical NIC; the new system will configure every Ethernet NIC."
 fi
@@ -1880,7 +1983,9 @@ install_debian() {
     # --- systemd-networkd configuration for the installed system ---
     # Match the NIC by MAC address: the new system may name it differently
     # (eth0 vs ens3), and matching every Ethernet NIC (v2.2) gave all NICs
-    # the same static IP on multi-NIC hosts.
+    # the same static IP on multi-NIC hosts. A second file matches it by name,
+    # for a card whose MAC address has changed since (a copied or restored
+    # virtual machine); networkd takes the first file that fits.
     if [ -n "$NIC_MAC" ]; then
         NETWORKD_MATCH="MACAddress=${NIC_MAC}"
     else
@@ -1916,6 +2021,32 @@ Gateway=${V_GATEWAY6}"
 GatewayOnLink=yes"
         fi
     fi
+
+    # shellcheck disable=SC2086  # one line for each server
+    NETWORKD_SETTINGS="[Network]
+Address=${V_IP}/${V_PREFIX}
+$(printf 'DNS=%s\n' $DNS_SERVERS)
+${NETWORKD_IPV6_NETWORK}
+${NETWORKD_ROUTE4}
+${NETWORKD_IPV6_BLOCK}"
+    NETWORKD_INSTALL="cat > /etc/systemd/network/10-static.network <<'EOF'
+[Match]
+${NETWORKD_MATCH}
+
+${NETWORKD_SETTINGS}
+EOF"
+    if [ -n "$NIC_MAC" ] && [ -n "$NIC_NAMES" ]; then
+        NETWORKD_INSTALL="${NETWORKD_INSTALL}
+cat > /etc/systemd/network/11-static-by-name.network <<'EOF'
+# Used when no card has the MAC address in 10-static.network any more, as in a
+# copied or restored virtual machine.
+[Match]
+Name=${NIC_NAMES}
+
+${NETWORKD_SETTINGS}
+EOF"
+    fi
+    # --- end of systemd-networkd configuration ---
 
     IPV6_SYSCTL=""
     if [ "$IPV6_USABLE" -eq 0 ]; then
@@ -1971,19 +2102,9 @@ net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 BBREOF
 
-# --- Network: systemd-networkd, NIC matched by MAC address ---
+# --- Network: systemd-networkd, NIC matched by MAC address, then by name ---
 mkdir -p /etc/systemd/network
-cat > /etc/systemd/network/10-static.network <<EOF
-[Match]
-${NETWORKD_MATCH}
-
-[Network]
-Address=${V_IP}/${V_PREFIX}
-$(echo "${DNS_SERVERS}" | tr ' ' '\n' | sed 's/^/DNS=/')
-${NETWORKD_IPV6_NETWORK}
-${NETWORKD_ROUTE4}
-${NETWORKD_IPV6_BLOCK}
-EOF
+${NETWORKD_INSTALL}
 
 # The DNS= lines above are for systemd-resolved, which Debian does not install.
 # Without it /etc/resolv.conf counts, and the installer put only the first
@@ -2088,7 +2209,7 @@ d-i partman/early_command string \
     debconf-set partman-auto/disk "\$disk"; \
     debconf-set grub-installer/bootdev "\$disk"; \
     vgchange -an 2>/dev/null || true; \
-    for v in \$(pvs --noheadings -o pv_name 2>/dev/null | grep "\$disk"); do pvremove -ff -y "\$v" 2>/dev/null || true; done; \
+    for v in \$(pvs --noheadings -o pv_name 2>/dev/null); do sh /pv-on-disk.sh "\$disk" "\$v" && pvremove -ff -y "\$v" 2>/dev/null || true; done; \
     mdadm --stop --scan 2>/dev/null || true; \
     wipefs -a "\$disk" 2>/dev/null || true
 
@@ -2141,7 +2262,14 @@ PRESEEDTAILEOF
     cp "${WORKDIR}/post-install.sh" ./post-install.sh
     mkdir -p ./preseed && cp "${WORKDIR}/post-install.sh" ./preseed/post-install.sh
     chmod +x ./post-install.sh ./preseed/post-install.sh
-    write_find_target_disk ./find-target-disk.sh "$(disk_fingerprint "$REAL_DISK")" "${REAL_DISK##*/}"
+    write_pv_on_disk ./pv-on-disk.sh
+    local disk_name="${REAL_DISK#/dev/}" disk_start
+    if ! disk_start="$(disk_fingerprint "$REAL_DISK")"; then
+        echo -e "${RED}Error: the start of ${REAL_DISK} cannot be read, so the installer could not recognise the disk.${NC}"
+        echo -e "${YELLOW}The disk has NOT been erased.${NC}"
+        exit 1
+    fi
+    write_find_target_disk ./find-target-disk.sh "$disk_start" "${disk_name//\//!}"
     if [ "$(sh ./find-target-disk.sh)" != "$REAL_DISK" ]; then
         echo -e "${RED}Error: ${REAL_DISK} cannot be told from the other disks, so the installer could take the wrong one.${NC}"
         echo -e "${YELLOW}The disk has NOT been erased.${NC}"
@@ -2346,6 +2474,11 @@ EOF
     local dns_list="" d
     for d in $DNS_SERVERS; do dns_list="${dns_list:+${dns_list}, }\"${d}\""; done
 
+    local settings="dhcp4: false
+      dhcp6: false${v6opts}
+      addresses: [${addrs}]
+      routes: [${route4}${route6}]
+      nameservers: {addresses: [${dns_list}]}"
     cat > "${ROOT_MNT}/etc/netplan/99-static-ip.yaml" <<EOF
 network:
   version: 2
@@ -2354,12 +2487,21 @@ network:
     primary:
       match:
         ${match}
-      dhcp4: false
-      dhcp6: false${v6opts}
-      addresses: [${addrs}]
-      routes: [${route4}${route6}]
-      nameservers: {addresses: [${dns_list}]}
+      ${settings}
 EOF
+    # The same for a card whose MAC address has changed since, as in a copied
+    # or restored virtual machine. "primary" sorts first and is taken when both
+    # fit; the start of the system does not wait for this one. With the same
+    # metric, netplan would warn about two default routes.
+    if [ -n "$NIC_MAC" ] && [ -n "$NIC_NAMES" ]; then
+        cat >> "${ROOT_MNT}/etc/netplan/99-static-ip.yaml" <<EOF
+    static-by-name:
+      match:
+        name: "${NIC_NAMES%% *}"
+      optional: true
+      ${settings//, via: /, metric: 100, via: }
+EOF
+    fi
     chmod 600 "${ROOT_MNT}/etc/netplan/99-static-ip.yaml"
 
     # 9. Disable cloud-init network generation
